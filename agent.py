@@ -21,9 +21,9 @@ from langchain.chat_models import init_chat_model
 from langgraph.graph import END, START, StateGraph
 from pydantic import BaseModel, Field
 
-from contradictions import detect, render
-from tools import (RESEARCH_FOCUS, SOURCES, TOOLS, bibliography, read_sources, reset_store,
-                   unreadable_sources)
+from contradictions import MAX_SOURCES, detect, render
+from tools import (RESEARCH_FOCUS, SEARCH_ABSTRACT, SOURCES, TOOLS, bibliography, openalex_search,
+                   read_sources, reset_store, unreadable_sources)
 from verifier import CITATION, annotate, verify
 
 load_dotenv()
@@ -148,15 +148,23 @@ class Plan(BaseModel):
     interpretation: str = Field(description="One-sentence interpretation of what the question is asking.")
     search_terms: list[str] = Field(
         description="2-3 ENGLISH academic search phrases (2-5 words each).")
+    counter_search: str = Field(
+        default="",
+        description="ONE English search phrase (2-5 words) to find replications, meta-analyses or critiques of the "
+                    "main claim/effect in the question. Empty string if the question is not about a claim or effect.")
 
 
 PLANNER_PROMPT = """You are a scientific research planner. Read the user's question:
 1. Interpret in one sentence WHAT the question is asking (interpretation). If it is ambiguous, pick the most likely meaning.
 2. Write 2-3 ENGLISH academic search phrases to find papers that answer it (search_terms).
    Each 2-5 words, using terms likely to appear in paper titles.
+3. If the question is about a claim or effect (X causes / improves / affects Y), write ONE search phrase that would
+   find studies TESTING that claim: replications, meta-analyses, critiques (counter_search). Otherwise "".
 Example: "How do microplastics affect human health?" →
   interpretation: "Asks about the health effects of microplastic exposure in humans."
-  search_terms: ["microplastics human health", "microplastic exposure toxicity"]"""
+  search_terms: ["microplastics human health", "microplastic exposure toxicity"]
+  counter_search: "microplastics health systematic review"
+Example: "Which programming languages are most used in bioinformatics?" → counter_search: """""
 
 
 def plan(question: str) -> Plan:
@@ -165,6 +173,36 @@ def plan(question: str) -> Plan:
         {"role": "system", "content": PLANNER_PROMPT},
         {"role": "user", "content": question},
     ])
+
+
+# ---------------------------------------------------------------- Karşı kanıt araması (KOD)
+# Çelişki dedektifi sadece elindeki makaleler arasında çelişki bulabilir. Mozart etkisi denemesinde
+# araştırmacı kendiliğinden "2010 sonrası" aradı ve etkiyi sorgulayan 1999 çalışmalarını hiç görmedi.
+# Bu yüzden tekrarlama / meta-analiz aramasını model değil KOD yapar: yıl sınırı yok, kapalı erişim de
+# dahil (okunamasa bile özeti dedektife kanıt olur).
+COUNTER_MAX = 3
+_COUNTER_WORDS = re.compile(r"meta.?analy|replicat|systematic review|re.?analy|fail|artifact|myth|critic|"
+                            r"null|no evidence|revisit|reconsider|question|requiem|bias", re.I)
+
+
+def counter_evidence(query: str) -> list[int]:
+    """Tekrarlama/meta-analiz/eleştiri makalelerini arar; ÖZETİ OLANLARDAN en fazla COUNTER_MAX tanesinin
+    numarasını döndürür. Başlığı/özeti "meta-analysis, replication, fail..." geçenler öne alınır."""
+    if not query.strip():
+        return []
+    before = {s["no"] for s in SOURCES.values()}
+    try:
+        openalex_search.invoke({"query": query, "count": 8, "by_citations": True, "open_access_only": False})
+    except Exception:
+        return []
+    found = []
+    for s in sorted(SOURCES.values(), key=lambda s: s["no"]):
+        if s["no"] in before:
+            continue
+        abstract = next((t for loc, t in s.get("evidence", []) if loc == SEARCH_ABSTRACT), "")
+        if abstract:  # özetsiz makaleden bulgu çıkarılamaz
+            found.append((not _COUNTER_WORDS.search(s["title"] + " " + abstract), s["no"]))
+    return [no for _, no in sorted(found)[:COUNTER_MAX]]
 
 
 # ---------------------------------------------------------------- LangGraph akışı
@@ -177,6 +215,7 @@ class State(TypedDict, total=False):
     question: str
     verify: bool             # False → doğrulayıcı atlanır (hızlı mod)
     plan: dict               # planlayıcının yorumu + arama terimleri
+    counter: list[int]       # karşı kanıt makalelerinin numaraları (kodun araması)
     round: int               # araştırmacı kaçıncı kez çalıştı
     draft: str               # araştırmacının yazdığı rapor
     results: list[dict]      # doğrulayıcının iddia başına kararları
@@ -190,12 +229,21 @@ def _planner(state: State) -> State:
         p = plan(state["question"]).model_dump()
     except Exception as e:  # planlayıcı çökerse soruyla devam et
         print(f"  (planner failed: {type(e).__name__}) — using the question directly")
-        p = {"interpretation": "", "search_terms": []}
+        p = {"interpretation": "", "search_terms": [], "counter_search": ""}
     p["search_terms"] = [t for t in p["search_terms"] if t.strip()][:3]
     RESEARCH_FOCUS["text"] = " ".join(p["search_terms"])
     print(f"🧭 Interpretation: {p['interpretation'] or '-'}")
-    print(f"🔤 Search terms: {', '.join(p['search_terms']) or '-'}\n")
-    return {"plan": p, "round": 0}
+    print(f"🔤 Search terms: {', '.join(p['search_terms']) or '-'}")
+    counter = counter_evidence(p.get("counter_search", ""))
+    if counter:
+        print(f"🥊 Counter-evidence search '{p['counter_search']}': "
+              + "; ".join(f"[{n}] {_title(n)[:60]}" for n in counter))
+    print()
+    return {"plan": p, "round": 0, "counter": counter}
+
+
+def _title(no: int) -> str:
+    return next((s["title"] for s in SOURCES.values() if s["no"] == no), "")
 
 
 def _researcher(state: State) -> State:
@@ -205,6 +253,12 @@ def _researcher(state: State) -> State:
         message += f"WHAT IT ASKS: {p['interpretation']}\n"
     if p.get("search_terms"):
         message += f"SEARCH TERMS: {'; '.join(p['search_terms'])}\n"
+    if state.get("counter"):
+        # Kodun bulduğu karşı kanıt: araştırmacı tartışmayı rapora yansıtsın
+        message += ("COUNTER-EVIDENCE already found for you (replications / meta-analyses / critiques — the claim "
+                    "may be contested). Their abstracts are known; cite them by number where relevant and say in the "
+                    "report whether the evidence is contested. Read one if its full text is available:\n"
+                    + "".join(f"- [{n}] {_title(n)[:100]}\n" for n in state["counter"]))
     if rnd > 1:
         # Geri bildirim KODDAN gelir: hangi makaleler okundu/okunamadı, kesin bilgi.
         read, unreadable = read_sources(), unreadable_sources()
@@ -235,7 +289,12 @@ def _contradictions(state: State) -> State:
     # Hangi makaleler? Okunanlar + raporda atıf yapılanlar (atıf yapılanın en azından özeti depoda var).
     cited = {int(n) for nums, _ in CITATION.findall(state["draft"]) for n in re.findall(r"\d+", nums)}
     read = read_sources()
-    sources = read + [s for s in SOURCES.values() if s["no"] in cited and s not in read]
+    # Karşı kanıt makaleleri HER ZAMAN dahil (rapora girmeseler de): dedektif tam bu tartışmayı arıyor.
+    # MAX_SOURCES sınırında kesilmesinler diye yerleri ayrılır.
+    counter = [s for s in SOURCES.values() if s["no"] in state.get("counter", [])]
+    rest = read + [s for s in SOURCES.values() if s["no"] in cited and s not in read]
+    rest = [s for s in rest if s not in counter]
+    sources = rest[:max(2, MAX_SOURCES - len(counter))] + counter
     # Bulgu çıkarma: düşünme kapalı (hızlı). Karşılaştırma: doğrulayıcının yargıcı (düşünme açık).
     return {"conflicts": detect(sources, _model(0.0, False), judge_model())}
 

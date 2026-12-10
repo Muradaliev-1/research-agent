@@ -44,7 +44,7 @@ The whole flow is a LangGraph `StateGraph`:
 planner → researcher ⟲ (code: at least 2 papers read?) → verifier → contradictions → final_report
 ```
 
-- **planner** — interprets the question in one sentence and produces 2-3 English search phrases (printed, so a misreading is visible up front).
+- **planner** — interprets the question in one sentence and produces 2-3 English search phrases (printed, so a misreading is visible up front), plus one *counter-evidence* phrase. **Code** then runs that search itself — no year limit, closed-access papers included — and keeps up to 3 replications / meta-analyses / critiques that have an abstract.
 - **researcher** — a tool-calling agent (`create_agent`) that searches, reads and drafts the report.
 - **loop** — *code* counts how many papers were actually read; if fewer than 2, the researcher gets one more round with a list of what could / could not be read.
 - **verifier** — checks every claim (see below).
@@ -144,6 +144,19 @@ What went wrong along the way, and the fix:
 
 **Honest caveat:** those two judge rules were written while looking at this test, so 3/3 is partly fitted to it (the rules name no topic, but the wording is close). On a topic outside the test set ("Does listening to Mozart improve spatial reasoning?") the detector worked correctly but found **no** contradiction — because the researcher only read two recent papers that agree; the 1999 meta-analysis that challenged the Mozart effect was never retrieved. **The detector can only find disagreements between papers that were actually read.**
 
+### v0.3.1: searching for counter-evidence
+So the planner now also writes a counter-evidence search phrase (e.g. `Mozart effect meta analysis`), and **code** runs it — the model had limited its own search to "2010 or later" and never saw the 1999 failures to replicate. The papers found are handed to the researcher ("the claim may be contested") and always go to the contradiction detector; closed-access papers are fine, their abstract is enough.
+
+Same question, before → after:
+
+| "Does listening to Mozart improve spatial reasoning?" | v0.3 | v0.3.1 |
+|---|---|---|
+| Papers used | 2 recent papers, both supportive | + a 2023 multiverse meta-analysis ("…perpetuate the Mozart effect myth") |
+| Short answer | "can temporarily enhance spatial reasoning, but debated" | "the evidence is **contested** … little support for a specific Mozart effect" |
+| Disagreements found | none | **1**: "BGM significantly improves spatial reasoning" ↔ "only little reason to suspect a specific Mozart effect" |
+
+The verifier still flagged 2 of the 4 claims in that report because the judge's quote ran into a second sentence that isn't verbatim in the source — the claims themselves look right, so these are probably false alarms.
+
 ## Setup
 ```bash
 python -m venv venv
@@ -178,7 +191,7 @@ MODEL=anthropic:claude-sonnet-5-5       # paid, strongest (pip install langchain
 - A local 8B model is much weaker than large models: reports can be shallow and it occasionally mistranslates or fabricates (→ that is what the verifier is for). On a laptop GPU a run takes ~3-4 min of research + ~70 s per claim of verification.
 - Verification only uses the passages that were read: a correct statement from an unread part of a paper can show up as "not supported".
 - Only open-access papers can be read; some publishers block PDF downloads (then the PMC full-text APIs are tried). Full-text APIs have no page numbers, so those citations use section names: `[3, Results]`. A field's key paper is sometimes unreadable (e.g. a 403 from the publisher, no repository copy).
-- Contradictions are only found between papers that were read; the researcher doesn't yet search specifically for replications or counter-evidence. The contradiction step adds ~1 min per compared pair.
+- Contradictions are only found between papers in the source set; the counter-evidence search helps, but only finds papers whose abstract is in OpenAlex. The contradiction step adds ~1 min per compared pair.
 - `read_paper` picks relevant chunks with simple keyword matching (embeddings would do better).
 
 ## Roadmap
@@ -186,5 +199,6 @@ MODEL=anthropic:claude-sonnet-5-5       # paid, strongest (pip install langchain
 - [x] **v0.2** — 🧪 Verified claims: a separate verifier checks every claim against the passages read and marks hallucinations
 - [x] **v0.2.1** — Stronger researcher: planner, read-count loop, better ranking
 - [x] **v0.3** — ⚔️ Contradiction detector: finds where papers disagree, with both quotes and a likely reason
+- [x] **v0.3.1** — Counter-evidence search (replications / meta-analyses) run by code
 - [ ] **v0.4** — 🕸️ Citation map (interactive graph)
 - [ ] **v1.0** — 🌉 Scientific Bridge Finder: proposes cross-disciplinary connections
