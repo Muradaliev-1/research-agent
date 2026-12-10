@@ -1,0 +1,279 @@
+"""
+Araştırma Agent'ı — makaleleri bulur, okur, kaynaklı rapor yazar ve raporu doğrular.
+
+Usage:
+    python agent.py "What are the most influential studies on CRISPR in agriculture?"
+    python agent.py                    # soruyu sonra sorar
+    python agent.py --fast "question"  # doğrulayıcıyı atla (v0.1 davranışı)
+"""
+from __future__ import annotations
+
+import os
+import re
+import sys
+from datetime import datetime
+from pathlib import Path
+from typing import TypedDict
+
+from dotenv import load_dotenv
+from langchain.agents import create_agent
+from langchain.chat_models import init_chat_model
+from langgraph.graph import END, START, StateGraph
+from pydantic import BaseModel, Field
+
+from tools import (RESEARCH_FOCUS, SOURCES, TOOLS, bibliography, read_sources, reset_store,
+                   unreadable_sources)
+from verifier import annotate, verify
+
+load_dotenv()
+
+# "provider:model" — .env'den değiştirilebilir.
+# Yerel, hesapsız: "ollama:qwen3:8b"  |  Bulut, ücretsiz: "groq:openai/gpt-oss-120b"
+# Ücretli: "anthropic:claude-sonnet-5-5"
+MODEL = os.getenv("MODEL", "ollama:qwen3:8b")
+# Göreli yol agent.py'nin klasörüne göre çözülür (nereden çalıştırırsan çalıştır aynı yer).
+REPORT_DIR = Path(__file__).resolve().parent / os.getenv("REPORT_DIR", "reports")
+
+SYSTEM_PROMPT = """You are a meticulous scientific research assistant. You answer the user's question based on REAL papers.
+
+Workflow (in this order, each step ONCE):
+1. Search with openalex_search using the SEARCH TERMS given in the message (by_citations=True for influential papers). If needed, also check arxiv_search for recent preprints.
+2. From the results, pick 2-3 papers that are TRULY relevant to the question and have "Full text: available".
+3. Read each with read_paper (give its number as source, e.g. source="3"; as question write WHAT you are looking for, not the paper title).
+   If a paper cannot be read, read another relevant paper from the list. Do NOT write the report before reading at least 2 papers.
+4. Write the report based ONLY on the papers you could read.
+
+Rules:
+- NEVER make things up. Use only information from the tools. If you could not find something, say "not found".
+- Take source numbers from the [n] numbers in the tool outputs; do not number sources yourself.
+- End every claim with its source: [3]. If you read it in the paper, add the location: [3, p.4] or [3, Results].
+- Leave irrelevant papers out of the report. Do not repeat the same search.
+
+Report format (Markdown, in English):
+## Short answer
+(2-3 sentences)
+## Key findings
+(bullet points, each with sources)
+## Open questions / limitations
+
+Do NOT write a "Sources" section — the program adds it automatically.
+"""
+
+
+def _model(temperature: float, thinking: bool, repeat_penalty: float | None = None):
+    if MODEL.startswith("ollama:"):
+        # Yerel model: Ollama'nın varsayılan bağlam penceresi küçük; 2-3 makale okununca
+        # taşar ve model baştaki talimatları sessizce unutur → pencereyi büyütüyoruz.
+        # Düşünme modu (qwen3) dizüstü GPU'da çok yavaş → varsayılan kapalı.
+        extra = {"repeat_penalty": repeat_penalty} if repeat_penalty else {}
+        return init_chat_model(
+            MODEL,
+            temperature=temperature,
+            num_ctx=int(os.getenv("OLLAMA_CONTEXT", "16384")),
+            reasoning=thinking,
+            **extra,
+        )
+    return init_chat_model(MODEL, temperature=temperature, max_retries=6)
+
+
+def build_agent():
+    # repeat_penalty: 8B model uzun raporda aynı maddeyi/soruyu tekrar tekrar yazabiliyor
+    # (bir denemede aynı açık soru 5 kez) → aynı kelime dizilerini tekrar üretmeyi zorlaştır.
+    model = _model(0.2, os.getenv("OLLAMA_THINKING", "0") == "1", repeat_penalty=1.15)
+    return create_agent(model=model, tools=TOOLS, system_prompt=SYSTEM_PROMPT)
+
+
+def judge_model():
+    """Doğrulayıcının modeli: sıcaklık 0 (tutarlı kararlar).
+    Düşünme modu VARSAYILAN AÇIK: testte kapalıyken doğru/yanlış iddiayı ayırt edemedi
+    (rice→"arpa" hatasını kaçırdı), açıkken ayırt etti. Bedeli: iddia başına ~70 sn."""
+    return _model(0.0, os.getenv("VERIFIER_THINKING", "1") == "1")
+
+
+def _text(message) -> str:
+    c = message.content
+    if isinstance(c, str):
+        return c
+    return "".join(b.get("text", "") for b in c if isinstance(b, dict))
+
+
+def research(message: str, quiet: bool = False) -> str:
+    """Araştırma agent'ını çalıştırır, adımları canlı gösterir, TASLAK raporu döndürür
+    (kaynakça ve doğrulama işaretleri olmadan). Kaynak deposunu SIFIRLAMAZ: ikinci turda
+    önceki turun aramaları/okumaları korunur (tekrar koruması + okunan pasajlar)."""
+    agent = build_agent()
+    report = ""
+    for chunk in agent.stream({"messages": [{"role": "user", "content": message}]},
+                              stream_mode="updates"):
+        for update in chunk.values():
+            if not isinstance(update, dict):
+                continue
+            for m in update.get("messages", []):
+                if m.type == "ai":
+                    for c in getattr(m, "tool_calls", None) or []:
+                        if not quiet:
+                            args = ", ".join(f"{k}={v!r}" for k, v in c["args"].items())
+                            print(f"  🔧 {c['name']}({args})")
+                    if not getattr(m, "tool_calls", None) and _text(m).strip():
+                        report = _text(m)
+                elif m.type == "tool" and not quiet:
+                    print(f"     ↳ {len(str(m.content))} chars received")
+    # Model yine de kaynak listesi yazdıysa at; listeyi kod üretir (numara karışmasın diye).
+    return remove_duplicates(re.split(r"\n#+\s*(Sources|References)", report)[0].rstrip())
+
+
+def remove_duplicates(report: str) -> str:
+    """Birebir tekrarlanan satırları (madde, soru) siler — başlıklar ve boş satırlar hariç. KOD yapar.
+    Hem raporu temizler hem de aynı iddianın iki kez doğrulanmasını önler."""
+    seen, lines = set(), []
+    for line in report.splitlines():
+        key = re.sub(r"\s+", " ", line).strip().lower()
+        if key and not key.startswith("#"):
+            if key in seen:
+                continue
+            seen.add(key)
+        lines.append(line)
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(lines))
+
+
+# ---------------------------------------------------------------- v0.2.1: planlayıcı
+class Plan(BaseModel):
+    interpretation: str = Field(description="One-sentence interpretation of what the question is asking.")
+    search_terms: list[str] = Field(
+        description="2-3 ENGLISH academic search phrases (2-5 words each).")
+
+
+PLANNER_PROMPT = """You are a scientific research planner. Read the user's question:
+1. Interpret in one sentence WHAT the question is asking (interpretation). If it is ambiguous, pick the most likely meaning.
+2. Write 2-3 ENGLISH academic search phrases to find papers that answer it (search_terms).
+   Each 2-5 words, using terms likely to appear in paper titles.
+Example: "How do microplastics affect human health?" →
+  interpretation: "Asks about the health effects of microplastic exposure in humans."
+  search_terms: ["microplastics human health", "microplastic exposure toxicity"]"""
+
+
+def plan(question: str) -> Plan:
+    """Soruyu yorumlar + İngilizce arama terimleri üretir. Hızlı olsun diye düşünme modu kapalı."""
+    return _model(0.0, False).with_structured_output(Plan).invoke([
+        {"role": "system", "content": PLANNER_PROMPT},
+        {"role": "user", "content": question},
+    ])
+
+
+# ---------------------------------------------------------------- LangGraph akışı
+#   planner → researcher ⟲ (kod: en az 2 makale okundu mu?) → verifier → final_report
+MIN_READ = 2
+MAX_ROUNDS = 2
+
+
+class State(TypedDict, total=False):
+    question: str
+    verify: bool             # False → doğrulayıcı atlanır (hızlı mod)
+    plan: dict               # planlayıcının yorumu + arama terimleri
+    round: int               # araştırmacı kaçıncı kez çalıştı
+    draft: str               # araştırmacının yazdığı rapor
+    results: list[dict]      # doğrulayıcının iddia başına kararları
+    report: str              # son rapor (işaretler + doğrulama özeti + kaynakça)
+
+
+def _planner(state: State) -> State:
+    reset_store()
+    try:
+        p = plan(state["question"]).model_dump()
+    except Exception as e:  # planlayıcı çökerse soruyla devam et
+        print(f"  (planner failed: {type(e).__name__}) — using the question directly")
+        p = {"interpretation": "", "search_terms": []}
+    p["search_terms"] = [t for t in p["search_terms"] if t.strip()][:3]
+    RESEARCH_FOCUS["text"] = " ".join(p["search_terms"])
+    print(f"🧭 Interpretation: {p['interpretation'] or '-'}")
+    print(f"🔤 Search terms: {', '.join(p['search_terms']) or '-'}\n")
+    return {"plan": p, "round": 0}
+
+
+def _researcher(state: State) -> State:
+    p, rnd = state.get("plan") or {}, state.get("round", 0) + 1
+    message = f"QUESTION: {state['question']}\n"
+    if p.get("interpretation"):
+        message += f"WHAT IT ASKS: {p['interpretation']}\n"
+    if p.get("search_terms"):
+        message += f"SEARCH TERMS: {'; '.join(p['search_terms'])}\n"
+    if rnd > 1:
+        # Geri bildirim KODDAN gelir: hangi makaleler okundu/okunamadı, kesin bilgi.
+        read, unreadable = read_sources(), unreadable_sources()
+        print(f"\n🔁 Only {len(read)} paper(s) could be read (need {MIN_READ}) → searching again (round {rnd})\n")
+        message += (f"\nIN THE PREVIOUS ATTEMPT only {len(read)} paper(s) could be read; at least {MIN_READ} are needed.\n"
+                    + "".join(f"- Read: [{s['no']}] {s['title'][:90]}\n" for s in read)
+                    + "".join(f"- COULD NOT BE READ (do not retry): [{s['no']}] {s['title'][:90]}\n" for s in unreadable)
+                    + "Search again with DIFFERENT terms (more general or synonyms) and read new, readable papers. "
+                      "You may cite the papers already read by their numbers.")
+    return {"draft": research(message), "round": rnd}
+
+
+def _after_research(state: State) -> str:
+    """Koşullu kenar (KOD karar verir): yeterli makale okunmadıysa bir tur daha ara;
+    taslak yoksa veya hızlı moddaysa doğrulamayı atla."""
+    if len(read_sources()) < MIN_READ and state.get("round", 1) < MAX_ROUNDS:
+        return "researcher"
+    return "verifier" if state.get("draft") and state.get("verify", True) else "final_report"
+
+
+def _verifier(state: State) -> State:
+    print("\n🧪 Verifying: checking every claim against the passages the agent read...\n")
+    return {"results": verify(state["draft"], SOURCES, judge_model())}
+
+
+def _final_report(state: State) -> State:
+    draft = state.get("draft", "")
+    if not draft:
+        return {"report": ""}
+    body = annotate(draft, state["results"]) if "results" in state else draft
+    return {"report": f"{body}\n\n## Sources\n{bibliography(draft)}"}
+
+
+def build_graph():
+    g = StateGraph(State)
+    g.add_node("planner", _planner)
+    g.add_node("researcher", _researcher)
+    g.add_node("verifier", _verifier)
+    g.add_node("final_report", _final_report)
+    g.add_edge(START, "planner")
+    g.add_edge("planner", "researcher")
+    g.add_conditional_edges("researcher", _after_research,
+                            ["researcher", "verifier", "final_report"])
+    g.add_edge("verifier", "final_report")
+    g.add_edge("final_report", END)
+    return g.compile()
+
+
+def save(question: str, report: str) -> Path:
+    REPORT_DIR.mkdir(parents=True, exist_ok=True)
+    now = datetime.now()
+    slug = re.sub(r"[^\w\s-]", "", question.lower())[:50].strip().replace(" ", "-") or "report"
+    path = REPORT_DIR / f"{now:%Y-%m-%d-%H%M}-{slug}.md"
+    path.write_text(
+        f"---\nquestion: \"{question}\"\nmodel: {MODEL}\ndate: {now:%Y-%m-%d %H:%M}\n---\n\n"
+        f"# {question}\n\n{report}\n",
+        encoding="utf-8",
+    )
+    return path
+
+
+def main():
+    # Windows konsolunda Türkçe karakter/emoji hatası olmasın
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
+    args = sys.argv[1:]
+    fast = "--fast" in args          # doğrulamayı atla
+    question = " ".join(a for a in args if a != "--fast").strip() or input("Research question: ").strip()
+    if not question:
+        return
+    print(f"\n🔎 Researching ({MODEL})...\n")
+    report = build_graph().invoke({"question": question, "verify": not fast}).get("report", "")
+    print("\n" + "=" * 70 + "\n" + (report or "(No report produced)") + "\n" + "=" * 70)
+    if report:
+        print(f"\n💾 Saved: {save(question, report)}")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,10 @@
+langchain>=1.0
+langgraph>=1.0
+langchain-ollama   # yerel model (varsayılan)
+langchain-groq     # bulut seçeneği
+python-dotenv
+requests
+pypdf
+ddgs
+# Ücretli Claude kullanmak istersen:
+# langchain-anthropic
