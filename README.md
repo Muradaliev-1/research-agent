@@ -182,6 +182,33 @@ Shared foundations (older works cited by 2+ of the papers):
 ```
 On the Mozart question, the three papers in the report never cite each other, but the map found what they share: *Music and spatial task performance* (1993), the paper that started the Mozart effect.
 
+## 🌉 v1.0 (step 1): Bridge Finder — Abstractor → Explorer → Novelty checker
+The long-term goal: take a problem, strip it down to its **structural skeleton**, find a **distant field** that already studies the same skeleton, and check whether anyone has built that bridge before. Big discoveries often come from such combinations (Uzzi et al. 2013, *Science*).
+
+```bash
+python bridge.py "problem description"
+python bridge.py --before 1983 "problem description"   # history test: only works published before 1983
+```
+- **Abstractor** (LLM) — skeleton (objects, relations, goal, constraints) + 4-6 far-away fields, each with a search phrase **in that field's own vocabulary**. Code drops phrases that just reuse the problem's words, and asks again in a narrow question if the model copies the whole problem.
+- **Explorer** (code) — finds the problem's own field (most common OpenAlex field among its own search results), searches each phrase, drops off-topic hits (at least 2 of the phrase's words must be in the title/abstract) and papers from the problem's own field; shortens long phrases if they return nothing.
+- **Novelty checker** (code) — for each paper: *how many works from the problem's field cite it?* One OpenAlex count (`cites:` + field filter). 0 → 🌉 new bridge, <5% → 🌱 rare, more → 🛣️ known. If the field is unknown, it says ❔ instead of guessing.
+
+**History test** — *simulated annealing* (1983) came from seeing chip layout as a physics problem. Given only the problem (no hint) and only pre-1983 papers:
+```
+🏠 Problem's own field (code): Engineering
+🔭 physics: 'metastable states in spin glass energy landscapes'
+   🌉 new bridge [Physics and Astronomy] Metastable states in spin glasses (1980) — 0 of 397 citations from Engineering
+🔭 biology: 'protein folding pathways with local minima'
+   🌉 new bridge [Biochemistry...] A simplified representation of protein conformations ... (1976) — 0 of 1211 citations from Engineering
+```
+In 3 of 3 runs the model proposed **spin glasses** — the analogy Kirkpatrick et al. actually used — and the code confirms nobody in engineering cited that work before 1983.
+Honest status: half a pass. It finds the right *field*, not yet the *method* (slow cooling / the Metropolis algorithm), and most weak analogies (ecology, economics) are also labelled "new bridge" — "nobody cited it" is not the same as "it is a deep match". Judging depth is the next step (Skeptic).
+
+What went wrong on the way (and was fixed in code):
+1. The model copied the whole problem as its "own field" search phrase → field unknown → **everything was labelled "new bridge" without data**. Now: a narrow follow-up question, and unknown field → ❔.
+2. Pre-1983 search returned junk ("El patio andaluz") — old papers rarely have abstracts in OpenAlex → on-topic word filter.
+3. Long phrases returned nothing → code shortens them (without stopwords).
+
 ## Setup
 ```bash
 python -m venv venv
@@ -228,3 +255,5 @@ MODEL=anthropic:claude-sonnet-5-5       # paid, strongest (pip install langchain
 - [x] **v0.3.1** — Counter-evidence search (replications / meta-analyses) run by code
 - [x] **v0.4** — 🕸️ Citation map: who cites whom + shared foundations, as an offline interactive HTML graph
 - [ ] **v1.0** — 🌉 Scientific Bridge Finder: proposes cross-disciplinary connections
+  - [x] step 1: Abstractor → Explorer → Novelty checker (`bridge.py`, history test half-passed)
+  - [ ] step 2: Skeptic (is the match deep?) + Dreamer (concrete research idea)
