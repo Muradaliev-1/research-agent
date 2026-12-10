@@ -21,6 +21,7 @@ from langchain.chat_models import init_chat_model
 from langgraph.graph import END, START, StateGraph
 from pydantic import BaseModel, Field
 
+import citation_map
 from contradictions import MAX_SOURCES, detect, render
 from tools import (RESEARCH_FOCUS, SEARCH_ABSTRACT, SOURCES, TOOLS, bibliography, openalex_search,
                    read_sources, reset_store, unreadable_sources)
@@ -220,6 +221,8 @@ class State(TypedDict, total=False):
     draft: str               # araştırmacının yazdığı rapor
     results: list[dict]      # doğrulayıcının iddia başına kararları
     conflicts: dict          # çelişki dedektifinin sonucu (v0.3)
+    stem: str                # dosya adı kökü (rapor .md ve harita .html aynı adı taşır)
+    citations: dict          # atıf haritasının verisi (v0.4)
     report: str             # son rapor (işaretler + doğrulama özeti + kaynakça)
 
 
@@ -276,7 +279,9 @@ def _after_research(state: State) -> str:
     taslak yoksa veya hızlı moddaysa doğrulamayı atla."""
     if len(read_sources()) < MIN_READ and state.get("round", 1) < MAX_ROUNDS:
         return "researcher"
-    return "verifier" if state.get("draft") and state.get("verify", True) else "final_report"
+    if not state.get("draft"):
+        return "final_report"
+    return "verifier" if state.get("verify", True) else "citation_map"
 
 
 def _verifier(state: State) -> State:
@@ -299,6 +304,22 @@ def _contradictions(state: State) -> State:
     return {"conflicts": detect(sources, _model(0.0, False), judge_model())}
 
 
+def _citation_map(state: State) -> State:
+    print("\n🕸️ Building the citation map (OpenAlex reference lists)...")
+    # Haritadaki makaleler: raporda atıf yapılanlar + okunanlar + karşı kanıt. LLM yok, sadece KOD.
+    cited = {int(n) for nums, _ in CITATION.findall(state["draft"]) for n in re.findall(r"\d+", nums)}
+    comparisons = (state.get("conflicts") or {}).get("comparisons", [])
+    cited |= {f[k]["source"] for f in comparisons for k in ("a", "b")}
+    counter = set(state.get("counter", []))
+    read = {s["no"] for s in read_sources()}
+    sources = [{**s, "role": "counter" if s["no"] in counter else "source"}
+               for s in sorted(SOURCES.values(), key=lambda s: s["no"]) if s["no"] in cited | counter | read]
+    data = citation_map.build(sources, comparisons)
+    links = sum(e["kind"] == "cites" for e in data["edges"])
+    print(f"   {len(data['nodes'])} nodes, {links} citation links" + (f" ({data['error']})" if data.get("error") else ""))
+    return {"citations": data}
+
+
 def _final_report(state: State) -> State:
     draft = state.get("draft", "")
     if not draft:
@@ -306,6 +327,8 @@ def _final_report(state: State) -> State:
     body = annotate(draft, state["results"]) if "results" in state else draft
     if state.get("conflicts"):
         body += render(state["conflicts"])
+    if state.get("citations", {}).get("nodes"):
+        body += citation_map.summary(state["citations"], f"{state.get('stem', 'report')}.html")
     # Kaynakça: rapor + çelişki bölümünde geçen bütün numaralar
     return {"report": f"{body}\n\n## Sources\n{bibliography(body)}"}
 
@@ -316,27 +339,35 @@ def build_graph():
     g.add_node("researcher", _researcher)
     g.add_node("verifier", _verifier)
     g.add_node("contradictions", _contradictions)
+    g.add_node("citation_map", _citation_map)
     g.add_node("final_report", _final_report)
     g.add_edge(START, "planner")
     g.add_edge("planner", "researcher")
     g.add_conditional_edges("researcher", _after_research,
-                            ["researcher", "verifier", "final_report"])
+                            ["researcher", "verifier", "citation_map", "final_report"])
     g.add_edge("verifier", "contradictions")
-    g.add_edge("contradictions", "final_report")
+    g.add_edge("contradictions", "citation_map")
+    g.add_edge("citation_map", "final_report")
     g.add_edge("final_report", END)
     return g.compile()
 
 
-def save(question: str, report: str) -> Path:
-    REPORT_DIR.mkdir(parents=True, exist_ok=True)
-    now = datetime.now()
+def stem(question: str, now: datetime) -> str:
+    """Dosya adı kökü: tarih-saat + sorudan kısa ad. Rapor (.md) ve harita (.html) aynı kökü kullanır."""
     slug = re.sub(r"[^\w\s-]", "", question.lower())[:50].strip().replace(" ", "-") or "report"
-    path = REPORT_DIR / f"{now:%Y-%m-%d-%H%M}-{slug}.md"
+    return f"{now:%Y-%m-%d-%H%M}-{slug}"
+
+
+def save(question: str, report: str, name: str, now: datetime, citations: dict | None = None) -> Path:
+    REPORT_DIR.mkdir(parents=True, exist_ok=True)
+    path = REPORT_DIR / f"{name}.md"
     path.write_text(
         f"---\nquestion: \"{question}\"\nmodel: {MODEL}\ndate: {now:%Y-%m-%d %H:%M}\n---\n\n"
         f"# {question}\n\n{report}\n",
         encoding="utf-8",
     )
+    if citations and citations.get("nodes"):
+        (REPORT_DIR / f"{name}.html").write_text(citation_map.to_html(citations, question), encoding="utf-8")
     return path
 
 
@@ -351,10 +382,15 @@ def main():
     if not question:
         return
     print(f"\n🔎 Researching ({MODEL})...\n")
-    report = build_graph().invoke({"question": question, "verify": not fast}).get("report", "")
+    now = datetime.now()
+    name = stem(question, now)
+    state = build_graph().invoke({"question": question, "verify": not fast, "stem": name})
+    report = state.get("report", "")
     print("\n" + "=" * 70 + "\n" + (report or "(No report produced)") + "\n" + "=" * 70)
     if report:
-        print(f"\n💾 Saved: {save(question, report)}")
+        print(f"\n💾 Saved: {save(question, report, name, now, state.get('citations'))}")
+        if state.get("citations", {}).get("nodes"):
+            print(f"🕸️ Citation map: {REPORT_DIR / (name + '.html')}")
 
 
 if __name__ == "__main__":

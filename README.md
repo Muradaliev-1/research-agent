@@ -1,6 +1,6 @@
 # 🔬 Research Agent
 
-> An LLM research agent that searches real papers (OpenAlex + arXiv), reads them, writes a cited report — then **fact-checks its own report against the passages it actually read** (flagging hallucinations) and **shows where the papers contradict each other**. Built with LangChain + LangGraph, runs **100% free and local** with Ollama (no API keys needed).
+> An LLM research agent that searches real papers (OpenAlex + arXiv), reads them, writes a cited report — then **fact-checks its own report against the passages it actually read** (flagging hallucinations) and **shows where the papers contradict each other** and **who cites whom** (interactive citation map). Built with LangChain + LangGraph, runs **100% free and local** with Ollama (no API keys needed).
 
 You ask a question. The agent finds **real papers**, reads their full text, and writes a report where every claim is tied to a source (and a page or section). Then a separate verifier checks each claim against the text the agent actually saw.
 
@@ -41,7 +41,7 @@ An LLM trying to "remember" papers on its own makes things up. Here the LLM gets
 The whole flow is a LangGraph `StateGraph`:
 
 ```
-planner → researcher ⟲ (code: at least 2 papers read?) → verifier → contradictions → final_report
+planner → researcher ⟲ (code: at least 2 papers read?) → verifier → contradictions → citation_map → final_report
 ```
 
 - **planner** — interprets the question in one sentence and produces 2-3 English search phrases (printed, so a misreading is visible up front), plus one *counter-evidence* phrase. **Code** then runs that search itself — no year limit, closed-access papers included — and keeps up to 3 replications / meta-analyses / critiques that have an abstract.
@@ -49,6 +49,7 @@ planner → researcher ⟲ (code: at least 2 papers read?) → verifier → cont
 - **loop** — *code* counts how many papers were actually read; if fewer than 2, the researcher gets one more round with a list of what could / could not be read.
 - **verifier** — checks every claim (see below).
 - **contradictions** — looks for places where the papers disagree (see v0.3 below).
+- **citation_map** — code fetches the papers' reference lists from OpenAlex and builds the citation map (see v0.4 below).
 - **final_report** — adds the ⚠️/❓ marks, a verification summary, the disagreements, and the source list.
 
 ### Design rule: let code do what a small model is bad at
@@ -157,6 +158,30 @@ Same question, before → after:
 
 The verifier flagged 2 of the 4 claims in that report. Re-running the judge showed why: its quote was not made up — it stitched three real sentences of the abstract together, skipping one in between, and the code searched for the quote as one block. Fix: the quote is now checked **sentence by sentence**, each sentence still verbatim — a fabricated or altered sentence is still caught. Verifier test after the fix: 2/4 errors caught, 0/2 false alarms (the missed claim is the judge itself: its reason says "the claim says wheat, the source says rice" but its verdict is still `supported`).
 
+## 🕸️ v0.4: citation map
+After the report, **code** (no LLM) pulls every paper's reference list from OpenAlex (`referenced_works`) and draws who cites whom. The report gets a short text summary, and a self-contained interactive HTML file is saved next to it (no libraries, works offline).
+
+It shows three things:
+- **Citations between the papers** in the report (arrows).
+- **Shared foundations**: older works cited by 2+ of the papers — the common ground a field builds on, found without asking the model anything.
+- The contradiction detector's results: red edge = the findings contradict, green dashed = they agree.
+
+x axis = publication year (so citations flow back in time), circle size = citation count, orange = counter-evidence papers. Hover for the title, click to open the paper.
+
+Example (`"Does sleep deprivation impair working memory?"`, 13 nodes, 27 citation links):
+```
+## 🕸️ Citation map
+Citations between the papers:
+- [3] cites [1]
+- [9] cites [1]
+
+Shared foundations (older works cited by 2+ of the papers):
+- Effects of Sleep Deprivation on Performance: A Meta-Analysis (1996) — cited by [1], [2], [3]
+- Altered brain response to verbal learning following sleep deprivation (2000) — cited by [1], [2], [3], [10]
+- ...
+```
+On the Mozart question, the three papers in the report never cite each other, but the map found what they share: *Music and spatial task performance* (1993), the paper that started the Mozart effect.
+
 ## Setup
 ```bash
 python -m venv venv
@@ -173,7 +198,7 @@ OpenAlex works without a key (~100 searches/day). You can optionally add `OPENAL
 ## Usage
 ```bash
 python agent.py "What are the most influential studies on CRISPR in agriculture?"
-python agent.py --fast "..."      # skip verification + contradictions (v0.1 behaviour)
+python agent.py --fast "..."      # skip verification + contradictions (the citation map is still built)
 python test_verifier.py           # verifier test
 python test_contradictions.py     # contradiction detector test
 ```
@@ -192,6 +217,7 @@ MODEL=anthropic:claude-sonnet-5-5       # paid, strongest (pip install langchain
 - Verification only uses the passages that were read: a correct statement from an unread part of a paper can show up as "not supported".
 - Only open-access papers can be read; some publishers block PDF downloads (then the PMC full-text APIs are tried). Full-text APIs have no page numbers, so those citations use section names: `[3, Results]`. A field's key paper is sometimes unreadable (e.g. a 403 from the publisher, no repository copy).
 - Contradictions are only found between papers in the source set; the counter-evidence search helps, but only finds papers whose abstract is in OpenAlex. The contradiction step adds ~1 min per compared pair.
+- The citation map only knows what OpenAlex knows: web pages and papers missing from OpenAlex appear without citation data (faded), and reference lists can be incomplete.
 - `read_paper` picks relevant chunks with simple keyword matching (embeddings would do better).
 
 ## Roadmap
@@ -200,5 +226,5 @@ MODEL=anthropic:claude-sonnet-5-5       # paid, strongest (pip install langchain
 - [x] **v0.2.1** — Stronger researcher: planner, read-count loop, better ranking
 - [x] **v0.3** — ⚔️ Contradiction detector: finds where papers disagree, with both quotes and a likely reason
 - [x] **v0.3.1** — Counter-evidence search (replications / meta-analyses) run by code
-- [ ] **v0.4** — 🕸️ Citation map (interactive graph)
+- [x] **v0.4** — 🕸️ Citation map: who cites whom + shared foundations, as an offline interactive HTML graph
 - [ ] **v1.0** — 🌉 Scientific Bridge Finder: proposes cross-disciplinary connections
