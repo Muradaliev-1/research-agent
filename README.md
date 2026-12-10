@@ -1,6 +1,6 @@
 # 🔬 Research Agent
 
-> An LLM research agent that searches real papers (OpenAlex + arXiv), reads them, writes a cited report — and then **fact-checks its own report against the passages it actually read**, flagging hallucinations. Built with LangChain + LangGraph, runs **100% free and local** with Ollama (no API keys needed).
+> An LLM research agent that searches real papers (OpenAlex + arXiv), reads them, writes a cited report — then **fact-checks its own report against the passages it actually read** (flagging hallucinations) and **shows where the papers contradict each other**. Built with LangChain + LangGraph, runs **100% free and local** with Ollama (no API keys needed).
 
 You ask a question. The agent finds **real papers**, reads their full text, and writes a report where every claim is tied to a source (and a page or section). Then a separate verifier checks each claim against the text the agent actually saw.
 
@@ -41,14 +41,15 @@ An LLM trying to "remember" papers on its own makes things up. Here the LLM gets
 The whole flow is a LangGraph `StateGraph`:
 
 ```
-planner → researcher ⟲ (code: at least 2 papers read?) → verifier → final_report
+planner → researcher ⟲ (code: at least 2 papers read?) → verifier → contradictions → final_report
 ```
 
 - **planner** — interprets the question in one sentence and produces 2-3 English search phrases (printed, so a misreading is visible up front).
 - **researcher** — a tool-calling agent (`create_agent`) that searches, reads and drafts the report.
 - **loop** — *code* counts how many papers were actually read; if fewer than 2, the researcher gets one more round with a list of what could / could not be read.
 - **verifier** — checks every claim (see below).
-- **final_report** — adds the ⚠️/❓ marks, a verification summary, and the source list.
+- **contradictions** — looks for places where the papers disagree (see v0.3 below).
+- **final_report** — adds the ⚠️/❓ marks, a verification summary, the disagreements, and the source list.
 
 ### Design rule: let code do what a small model is bad at
 The default model is an 8B model running on a laptop GPU. It is decent at language, bad at bookkeeping. So everything deterministic is done by code, not by the LLM:
@@ -109,6 +110,40 @@ Same questions, before → after:
 
 What changed: the planner node, the read-count loop, open-access-only search (readable results went from 3/6 to 6/6 in a test query), relevance × log(citations) ranking (citation-only ranking surfaced popular off-topic papers; relevance-only lost the field's landmark papers), and duplicate-line removal.
 
+## ⚔️ v0.3: where do the papers disagree?
+Science moves through disagreement: an original study finds an effect, a large replication does not. v0.3 adds a step that surfaces this, using the same pattern as the verifier — the LLM answers narrow questions, **code** does the rest and checks the LLM's work.
+
+1. **Extract findings** (LLM, 1 call per paper): 1-3 main findings + a verbatim quote. *Code* drops any finding whose quote is not in the source, and any sentence that only *reports another study's* result ("In their study…", "et al.", "previous studies…") — the model kept passing those off as the paper's own finding.
+2. **Pair them** (code): findings from different papers on the same subject (shared title words + shared content words). Comparing every pair with the LLM would be far too slow.
+3. **Compare** (LLM judge, 1 narrow question per pair): `agree` / `contradict` / `unrelated` + the most likely reason. The judge sees the paper titles, because a finding like "the average effect size was zero" doesn't name its subject.
+4. **Report section** (code): both quotes side by side + possible reason; if there is no disagreement it says so.
+
+```
+## ⚔️ Where the sources disagree
+- **[3] vs [4]** — [3] reports a significant ego-depletion effect, while [4] finds d = 0.04 with a 95% CI including zero.
+  - [3]: "people who forced themselves to eat radishes instead of tempting chocolates subsequently quit faster…"
+  - [4]: "The size of the ego-depletion effect was small with 95% confidence intervals (CIs) that encompassed zero…"
+  - *Possible reason:* small original sample vs. large preregistered replication
+```
+
+**Test** (`test_contradictions.py`): well-known disagreements from psychology's replication crisis, added by DOI (not by search):
+
+| Pair | Expected | Run 1 | Final |
+|---|---|---|---|
+| Carney 2010 (power posing changes hormones) ↔ Simmons & Simonsohn 2017 (p-curve: no evidential value) | contradict | ✘ agree | ✔ contradict |
+| Baumeister 1998 (ego depletion) ↔ Hagger 2016 (multilab replication, d ≈ 0) | contradict | ✘ not even paired | ✔ contradict |
+| Hagger 2016 ↔ Carter 2015 (both: little or no effect) — *false-alarm check* | agree | ✔ agree | ✔ agree |
+| Candidate pairs across different topics (should be 0) | 0 | 0 → 9 after a looser matcher | 0 |
+
+What went wrong along the way, and the fix:
+- Simmons' abstract *describes* Carney's result ("In their study, participants… had higher testosterone"); the model extracted it as Simmons' own finding and then judged the two papers to **agree**. → code filter for reported results.
+- Generic words ("low", "risk", "size", "meta") paired unrelated papers. → the two titles must share a meaningful word.
+- The judge called "effect size zero" vs. "power posing raised testosterone" *unrelated* (different questions). → titles as context, plus a rule: a replication/meta-analysis that finds no evidence for an effect contradicts a study reporting it.
+- That rule then made the judge call two *null* results a contradiction ("small effect, CI includes zero" vs. "very little evidence"). → a second rule: two findings that both report no/weak evidence **agree**.
+- The model occasionally returns broken JSON → one retry.
+
+**Honest caveat:** those two judge rules were written while looking at this test, so 3/3 is partly fitted to it (the rules name no topic, but the wording is close). On a topic outside the test set ("Does listening to Mozart improve spatial reasoning?") the detector worked correctly but found **no** contradiction — because the researcher only read two recent papers that agree; the 1999 meta-analysis that challenged the Mozart effect was never retrieved. **The detector can only find disagreements between papers that were actually read.**
+
 ## Setup
 ```bash
 python -m venv venv
@@ -125,8 +160,9 @@ OpenAlex works without a key (~100 searches/day). You can optionally add `OPENAL
 ## Usage
 ```bash
 python agent.py "What are the most influential studies on CRISPR in agriculture?"
-python agent.py --fast "..."      # skip verification (v0.1 behaviour)
+python agent.py --fast "..."      # skip verification + contradictions (v0.1 behaviour)
 python test_verifier.py           # verifier test
+python test_contradictions.py     # contradiction detector test
 ```
 Reports are saved as Markdown to `REPORT_DIR` (default: `reports/`).
 
@@ -142,12 +178,13 @@ MODEL=anthropic:claude-sonnet-5-5       # paid, strongest (pip install langchain
 - A local 8B model is much weaker than large models: reports can be shallow and it occasionally mistranslates or fabricates (→ that is what the verifier is for). On a laptop GPU a run takes ~3-4 min of research + ~70 s per claim of verification.
 - Verification only uses the passages that were read: a correct statement from an unread part of a paper can show up as "not supported".
 - Only open-access papers can be read; some publishers block PDF downloads (then the PMC full-text APIs are tried). Full-text APIs have no page numbers, so those citations use section names: `[3, Results]`. A field's key paper is sometimes unreadable (e.g. a 403 from the publisher, no repository copy).
+- Contradictions are only found between papers that were read; the researcher doesn't yet search specifically for replications or counter-evidence. The contradiction step adds ~1 min per compared pair.
 - `read_paper` picks relevant chunks with simple keyword matching (embeddings would do better).
 
 ## Roadmap
 - [x] **v0.1** — Search + full-text reading + cited report
 - [x] **v0.2** — 🧪 Verified claims: a separate verifier checks every claim against the passages read and marks hallucinations
 - [x] **v0.2.1** — Stronger researcher: planner, read-count loop, better ranking
-- [ ] **v0.3** — ⚔️ Contradiction detector: finds where papers disagree with each other
+- [x] **v0.3** — ⚔️ Contradiction detector: finds where papers disagree, with both quotes and a likely reason
 - [ ] **v0.4** — 🕸️ Citation map (interactive graph)
 - [ ] **v1.0** — 🌉 Scientific Bridge Finder: proposes cross-disciplinary connections

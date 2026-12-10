@@ -21,9 +21,10 @@ from langchain.chat_models import init_chat_model
 from langgraph.graph import END, START, StateGraph
 from pydantic import BaseModel, Field
 
+from contradictions import detect, render
 from tools import (RESEARCH_FOCUS, SOURCES, TOOLS, bibliography, read_sources, reset_store,
                    unreadable_sources)
-from verifier import annotate, verify
+from verifier import CITATION, annotate, verify
 
 load_dotenv()
 
@@ -71,6 +72,12 @@ def _model(temperature: float, thinking: bool, repeat_penalty: float | None = No
             temperature=temperature,
             num_ctx=int(os.getenv("OLLAMA_CONTEXT", "16384")),
             reasoning=thinking,
+            # Zaman aşımı: bilgisayar uykuya geçerse Ollama bağlantısı kopuyor ve
+            # zaman aşımı yoksa program sonsuza kadar bekliyor (bir test 5 saat dondu).
+            client_kwargs={"timeout": int(os.getenv("OLLAMA_TIMEOUT", "600"))},
+            # Cevap uzunluğu sınırı: düşünme modu bazen bitmeyen bir döngüye giriyor; token
+            # akmaya devam ettiği için zaman aşımı tetiklenmiyor (bir test 50 dk takıldı).
+            num_predict=int(os.getenv("OLLAMA_MAX_TOKENS", "4096")),
             **extra,
         )
     return init_chat_model(MODEL, temperature=temperature, max_retries=6)
@@ -161,7 +168,7 @@ def plan(question: str) -> Plan:
 
 
 # ---------------------------------------------------------------- LangGraph akışı
-#   planner → researcher ⟲ (kod: en az 2 makale okundu mu?) → verifier → final_report
+#   planner → researcher ⟲ (kod: en az 2 makale okundu mu?) → verifier → contradictions → final_report
 MIN_READ = 2
 MAX_ROUNDS = 2
 
@@ -173,7 +180,8 @@ class State(TypedDict, total=False):
     round: int               # araştırmacı kaçıncı kez çalıştı
     draft: str               # araştırmacının yazdığı rapor
     results: list[dict]      # doğrulayıcının iddia başına kararları
-    report: str              # son rapor (işaretler + doğrulama özeti + kaynakça)
+    conflicts: dict          # çelişki dedektifinin sonucu (v0.3)
+    report: str             # son rapor (işaretler + doğrulama özeti + kaynakça)
 
 
 def _planner(state: State) -> State:
@@ -222,12 +230,25 @@ def _verifier(state: State) -> State:
     return {"results": verify(state["draft"], SOURCES, judge_model())}
 
 
+def _contradictions(state: State) -> State:
+    print("\n⚔️ Looking for contradictions between the papers...\n")
+    # Hangi makaleler? Okunanlar + raporda atıf yapılanlar (atıf yapılanın en azından özeti depoda var).
+    cited = {int(n) for nums, _ in CITATION.findall(state["draft"]) for n in re.findall(r"\d+", nums)}
+    read = read_sources()
+    sources = read + [s for s in SOURCES.values() if s["no"] in cited and s not in read]
+    # Bulgu çıkarma: düşünme kapalı (hızlı). Karşılaştırma: doğrulayıcının yargıcı (düşünme açık).
+    return {"conflicts": detect(sources, _model(0.0, False), judge_model())}
+
+
 def _final_report(state: State) -> State:
     draft = state.get("draft", "")
     if not draft:
         return {"report": ""}
     body = annotate(draft, state["results"]) if "results" in state else draft
-    return {"report": f"{body}\n\n## Sources\n{bibliography(draft)}"}
+    if state.get("conflicts"):
+        body += render(state["conflicts"])
+    # Kaynakça: rapor + çelişki bölümünde geçen bütün numaralar
+    return {"report": f"{body}\n\n## Sources\n{bibliography(body)}"}
 
 
 def build_graph():
@@ -235,12 +256,14 @@ def build_graph():
     g.add_node("planner", _planner)
     g.add_node("researcher", _researcher)
     g.add_node("verifier", _verifier)
+    g.add_node("contradictions", _contradictions)
     g.add_node("final_report", _final_report)
     g.add_edge(START, "planner")
     g.add_edge("planner", "researcher")
     g.add_conditional_edges("researcher", _after_research,
                             ["researcher", "verifier", "final_report"])
-    g.add_edge("verifier", "final_report")
+    g.add_edge("verifier", "contradictions")
+    g.add_edge("contradictions", "final_report")
     g.add_edge("final_report", END)
     return g.compile()
 
