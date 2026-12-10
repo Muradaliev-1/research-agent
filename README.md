@@ -155,7 +155,7 @@ Same question, before → after:
 | Short answer | "can temporarily enhance spatial reasoning, but debated" | "the evidence is **contested** … little support for a specific Mozart effect" |
 | Disagreements found | none | **1**: "BGM significantly improves spatial reasoning" ↔ "only little reason to suspect a specific Mozart effect" |
 
-The verifier still flagged 2 of the 4 claims in that report because the judge's quote ran into a second sentence that isn't verbatim in the source — the claims themselves look right, so these are probably false alarms.
+The verifier flagged 2 of the 4 claims in that report. Re-running the judge showed why: its quote was not made up — it stitched three real sentences of the abstract together, skipping one in between, and the code searched for the quote as one block. Fix: the quote is now checked **sentence by sentence**, each sentence still verbatim — a fabricated or altered sentence is still caught. Verifier test after the fix: 2/4 errors caught, 0/2 false alarms (the missed claim is the judge itself: its reason says "the claim says wheat, the source says rice" but its verdict is still `supported`).
 
 ## Setup
 ```bash

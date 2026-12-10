@@ -123,8 +123,13 @@ def quote_in_passages(quote: str, passages: list[str], threshold: float = 0.8) -
                 return True
         return False
 
-    # "…" ile kısaltılmış alıntı: her parça ayrı ayrı pasajda geçmeli
-    parts = [p.strip() for p in re.split(r"\.{3}|…|\[\.\.\.\]", normalize(quote)) if len(p.strip()) >= 15]
+    # Alıntı parçalara bölünür, her parça AYRI AYRI pasajda geçmeli:
+    # - "…" ile kısaltılmış alıntı
+    # - birden çok cümle: yargıç gerçek cümleleri aradaki bir cümleyi atlayarak birleştirebiliyor
+    #   (Mozart testi: 3 gerçek cümle, arada 1 atlanmış → eskiden "uydurma" sayılıyordu).
+    #   Bölme küçük harfe çevirmeden ÖNCE: ". " + büyük harf/parantez = yeni cümle ("0.09-0.43" bölünmez).
+    sentences = re.split(r"(?<=[.!?])\s+(?=[A-Z(\"'])|\.{3}|…|\[\.\.\.\]", quote)
+    parts = [p.strip() for p in map(normalize, sentences) if len(p.strip()) >= 15]
     return bool(parts) and all(part_found(p) for p in parts)
 
 
