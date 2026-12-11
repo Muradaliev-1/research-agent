@@ -182,7 +182,7 @@ Shared foundations (older works cited by 2+ of the papers):
 ```
 On the Mozart question, the three papers in the report never cite each other, but the map found what they share: *Music and spatial task performance* (1993), the paper that started the Mozart effect.
 
-## 🌉 v1.0 (step 1): Bridge Finder — Abstractor → Explorer → Novelty checker
+## 🌉 v1.0 (in progress): Bridge Finder — Abstractor → Explorer → Novelty checker → Skeptic → Dreamer
 The long-term goal: take a problem, strip it down to its **structural skeleton**, find a **distant field** that already studies the same skeleton, and check whether anyone has built that bridge before. Big discoveries often come from such combinations (Uzzi et al. 2013, *Science*).
 
 ```bash
@@ -202,7 +202,19 @@ python bridge.py --before 1983 "problem description"   # history test: only work
    🌉 new bridge [Biochemistry...] A simplified representation of protein conformations ... (1976) — 0 of 1211 citations from Engineering
 ```
 In 3 of 3 runs the model proposed **spin glasses** — the analogy Kirkpatrick et al. actually used — and the code confirms nobody in engineering cited that work before 1983.
-Honest status: half a pass. It finds the right *field*, not yet the *method* (slow cooling / the Metropolis algorithm), and most weak analogies (ecology, economics) are also labelled "new bridge" — "nobody cited it" is not the same as "it is a deep match". Judging depth is the next step (Skeptic).
+Honest status: half a pass. It finds the right *field*, not yet the *method*, and "nobody cited it" is not the same as "it is a deep match" — so step 2 adds two more agents.
+
+### Step 2: Skeptic + Dreamer
+- **Skeptic** — (1) the LLM maps every skeleton element to something in the paper and must copy the words that show it; code checks each quote is verbatim and that no quote is reused. (2) A narrow yes/no question: *does the paper itself state the problem's **core difficulty**?* (written by the Abstractor in field-neutral words), again with a verbatim quote checked by code. **Deep = at least half of the skeleton matched AND the core difficulty found.**
+- **Dreamer** — only for deep bridges: one concrete idea + a test, built on a mechanism quoted verbatim from the paper's abstract (code flags it ⚠️ if the quote is not there).
+
+What happened:
+| Run | Skeptic | Dreamer |
+|---|---|---|
+| Mapping only | ❌ too lenient: a *Gothic screenwriting* paper got 5/7, a *food product* paper 6/7 → "deep". The quotes were real; the mapping was nonsense ("completeness" ↔ "cost"). Generic elements like "units" match anything. | From Levinthal's *Are there pathways for protein folding?* (1968): *"non-local moves … with a probability that decreases exponentially with time"* — the core of simulated annealing. **But** its test said "a modified simulated annealing algorithm": the model knows the 1983 answer from training, so the history test is **contaminated** for this famous case. |
+| + core-difficulty check | First try: asked in the problem's own words → said "no" even to Levinthal. Asked in field-neutral words → Levinthal ✔ yes (verbatim quote), Gothic ✘, food ✘. In the full run: **no false "deep"** — but also no true one, because that run's search phrases found weaker papers (LLM output varies between runs). | (not reached) |
+
+The bottleneck is now the **Explorer**: the same problem gives different search phrases on each run, and pre-1983 OpenAlex search is noisy. And a history test needs cases the model has *not* memorised.
 
 What went wrong on the way (and was fixed in code):
 1. The model copied the whole problem as its "own field" search phrase → field unknown → **everything was labelled "new bridge" without data**. Now: a narrow follow-up question, and unknown field → ❔.
@@ -256,4 +268,5 @@ MODEL=anthropic:claude-sonnet-5-5       # paid, strongest (pip install langchain
 - [x] **v0.4** — 🕸️ Citation map: who cites whom + shared foundations, as an offline interactive HTML graph
 - [ ] **v1.0** — 🌉 Scientific Bridge Finder: proposes cross-disciplinary connections
   - [x] step 1: Abstractor → Explorer → Novelty checker (`bridge.py`, history test half-passed)
-  - [ ] step 2: Skeptic (is the match deep?) + Dreamer (concrete research idea)
+  - [x] step 2: Skeptic (quoted mapping + core-difficulty check) + Dreamer (idea grounded in a quoted mechanism)
+  - [ ] step 3: a steadier Explorer (several phrases per field, merged) + history tests the model has not memorised

@@ -1,10 +1,13 @@
-"""v1.0 (step 1) — Scientific Bridge Finder: Abstractor → Explorer → Novelty checker.
+"""v1.0 — Scientific Bridge Finder: Abstractor → Explorer → Novelty checker → Skeptic → Dreamer.
 
 Fikir: bir problemin yapısal iskeletini çıkar, aynı iskeleti UZAK bir alanda çözmüş gerçek makaleleri bul,
 ve bu iki alan arasında daha önce köprü kurulmuş mu diye bak.
 - Soyutlayıcı (LLM): iskelet + uzak alanlar + her alanın KENDİ dilinde arama terimi (yaratıcı kısım).
 - Kâşif (KOD): OpenAlex araması; problemin kendi alanını kod bulur ve o alanı eler; uzaklığı etiketler.
 - Yenilik kontrolcüsü (KOD): bulunan makaleye problemin alanından kaç çalışma atıf yapmış? 0 → yeni köprü adayı.
+- Şüpheci (LLM eşler, KOD puanlar): iskeletin her öğesi makalede neye karşılık geliyor? Alıntı birebir olmalı;
+  derinlik = alıntıyla kanıtlanan öğe oranı.
+- Hayalperest (LLM): derin köprüler için somut araştırma fikri; dayandığı mekanizma alıntısını KOD denetler.
 
 Usage:
   python bridge.py "problem description"
@@ -24,10 +27,12 @@ from pydantic import BaseModel, Field
 
 from agent import REPORT_DIR, _model
 from tools import HEADERS, TIMEOUT, _decode_abstract
+from verifier import quote_in_passages
 
 API = "https://api.openalex.org/works"
 PER_QUERY = 3          # her analoji için en fazla kaç makale
 MAX_ANALOGIES = 6
+MAX_IDEAS = 3          # Hayalperest en fazla kaç köprü için fikir yazsın (her biri ~1-2 dk)
 
 
 # ---------------------------------------------------------------- 1) Abstractor (LLM)
@@ -43,6 +48,8 @@ class Skeleton(BaseModel):
     relations: list[str] = Field(description="How the objects interact, without domain words.")
     goal: str = Field(description="What we want to achieve, without domain words.")
     constraints: list[str] = Field(description="What makes it hard, without domain words.")
+    core_difficulty: str = Field(description="ONE sentence: the essential difficulty in field-neutral words that a physicist, "
+                                             "biologist or economist would all recognise (no words about the problem's objects or methods).")
     analogies: list[Analogy] = Field(description="4-6 distant fields where this same skeleton is studied.")
 
 
@@ -62,6 +69,7 @@ Given a PROBLEM:
 Example (do not reuse): PROBLEM "How can we tell in advance that a power grid is close to a blackout?"
  skeleton: objects "a network of coupled units"; relations "load shifts to neighbours when a unit fails";
            goal "detect that the system is near a tipping point before it tips"; constraints "the collapse is sudden, few warning signs"
+ core difficulty: "a slowly changing system can cross a threshold and jump abruptly to a different state"
  analogies: ecology — "lake ecosystem shifts suddenly from clear to turbid" — "critical slowing down regime shift";
             medicine — "epileptic seizure as a sudden brain state change" — "seizure prediction early warning";
             finance — "market crash after cascading defaults" — "systemic risk contagion banks"
@@ -190,11 +198,139 @@ def novelty(work: dict, source: dict, before: int | None) -> None:
                        "🌱 rare bridge" if total and n / total < 0.05 else "🛣️ known bridge")
 
 
+# ---------------------------------------------------------------- 4) Skeptic (LLM eşler, KOD puanlar)
+class Match(BaseModel):
+    element_no: int = Field(description="Number of the skeleton element.")
+    counterpart: str = Field(description="What plays this role in the paper (empty if nothing).")
+    quote: str = Field(description="Words copied VERBATIM from the paper's title/abstract that show the counterpart (empty if none).")
+
+
+class Judgement(BaseModel):
+    matches: list[Match]
+
+
+class Core(BaseModel):
+    answer: str = Field(description="'yes' or 'no'")
+    quote: str = Field(description="The sentence of the paper that states the difficulty, copied VERBATIM (empty if no).")
+
+
+CORE_PROMPT = """You are a strict reviewer. Answer only from the PAPER text.
+Does the paper itself study a system that has this DIFFICULTY? Answer 'yes' only if a sentence of the paper states
+that difficulty (in the paper's own terms), and copy that sentence verbatim. Similar words are not enough:
+the same kind of difficulty must be present. Answer no if the paper has no such sentence."""
+
+
+def core_check(sk: Skeleton, work: dict) -> str:
+    """Çekirdek zorluk makalede var mı? Dar evet/hayır sorusu + alıntıyı KOD denetler. Döner: kanıt cümlesi ya da "".
+    Neden: genel öğeler ("units", "links") her metinde karşılık buluyor — Gotik senaryo makalesi 5/7 "derin" çıktı.
+    Zorluk alan-bağımsız dille sorulmalı: problemin kelimeleriyle sorulunca model Levinthal'e bile "hayır" dedi."""
+    text = f"{work['title']}. {work['abstract']}"
+    try:
+        r = _model(0.0, True).with_structured_output(Core).invoke([
+            {"role": "system", "content": CORE_PROMPT},
+            {"role": "user", "content": f"DIFFICULTY: {sk.core_difficulty}\n\nPAPER:\n{text[:3000]}"}])
+    except Exception:
+        return ""
+    return r.quote.strip() if r.answer.strip().lower().startswith("yes") and quoted(r.quote, text) else ""
+
+
+SKEPTIC_PROMPT = """You are a skeptical reviewer checking whether an analogy is DEEP or only SURFACE-level.
+You get the numbered elements of a problem's SKELETON and a PAPER (title + abstract) from another field.
+For EACH element, say what plays the same role in the paper and copy the words from the paper that show it, VERBATIM.
+If nothing in the paper plays that role, leave counterpart and quote empty. Do not stretch: an empty answer is better than a forced one.
+
+Example (do not reuse): skeleton "1. object: a network of coupled units 2. goal: detect a tipping point before it happens"
+ paper "Rising variance as an early warning of lake eutrophication ... phosphorus loading ... regime shift"
+ → 1: counterpart "lake ecosystem", quote "lake eutrophication"; 2: counterpart "early warning of regime shift", quote "early warning"
+"""
+
+
+def elements(sk: Skeleton) -> list[str]:
+    return ([f"object: {o}" for o in sk.objects] + [f"relation: {r}" for r in sk.relations]
+            + [f"goal: {sk.goal}"] + [f"constraint: {c}" for c in sk.constraints])
+
+
+def _norm(t: str) -> str:
+    # Parantez/tırnak yok sayılır: "(temperature-dependent) critical value" alıntısı parantezsiz yazılınca reddediliyordu
+    t = re.sub(r"[()\[\]\"'“”‘’]", " ", t)
+    return re.sub(r"\s+", " ", re.sub(r"(\w)-\s*(\w)", r"\1\2", t)).strip().lower()
+
+
+def quoted(quote: str, text: str) -> bool:
+    """KOD denetimi: alıntı makalede birebir geçiyor mu? Çok kısa alıntı (<8 harf) sayılmaz."""
+    q = _norm(quote).strip(" .\"'")
+    return len(q) >= 8 and (q in _norm(text) or quote_in_passages(quote, [text]))
+
+
+def skeptic(sk: Skeleton, work: dict) -> None:
+    """Derinlik = iskelet öğelerinden kaçı makalede ALINTIYLA kanıtlanmış karşılık buldu (KOD sayar).
+    Aynı alıntı iki öğeyi kanıtlayamaz (model tek cümleyi her yere yapıştırmasın)."""
+    els = elements(sk)
+    if not work["abstract"]:
+        work["depth"], work["verdict"], work["matches"], work["core"] = None, "❔ title only (cannot judge)", [], ""
+        return
+    text = f"{work['title']}. {work['abstract']}"
+    numbered = "\n".join(f"{i}. {e}" for i, e in enumerate(els, 1))
+    try:
+        # Düşünme AÇIK: kapalıyken 8B model hiçbir öğeyi eşleştiremedi (7/7 boş); açıkken "metastable states" vb. buldu
+        j = _model(0.0, True).with_structured_output(Judgement).invoke([
+            {"role": "system", "content": SKEPTIC_PROMPT},
+            {"role": "user", "content": f"SKELETON:\n{numbered}\n\nPAPER:\n{text[:3000]}"}])
+        found = j.matches
+    except Exception as e:
+        work["depth"], work["verdict"], work["matches"], work["core"] = None, f"❔ judge failed ({type(e).__name__})", [], ""
+        return
+    used, matches = set(), []
+    for m in found:
+        q = _norm(m.quote)
+        if 1 <= m.element_no <= len(els) and m.counterpart.strip() and q not in used and quoted(m.quote, text) \
+                and m.element_no not in {x["no"] for x in matches}:
+            used.add(q)
+            matches.append({"no": m.element_no, "element": els[m.element_no - 1],
+                            "counterpart": m.counterpart.strip(), "quote": m.quote.strip()})
+    work["matches"] = sorted(matches, key=lambda x: x["no"])
+    work["depth"] = len(matches) / len(els)
+    # "Derin" için iki şart: öğelerin çoğu eşleşmeli VE çekirdek zorluk makalede alıntıyla kanıtlanmalı
+    work["core"] = core_check(sk, work) if work["depth"] >= 0.3 else ""
+    work["verdict"] = ("💪 deep" if work["depth"] >= 0.5 and work["core"] else
+                       "🤏 partial" if work["depth"] >= 0.3 else "🪶 shallow")
+
+
+# ---------------------------------------------------------------- 5) Dreamer (LLM fikir, KOD dayanağı denetler)
+class Idea(BaseModel):
+    mechanism_quote: str = Field(description="The sentence or phrase of the paper's abstract describing the method/mechanism to borrow, copied VERBATIM.")
+    idea: str = Field(description="2-3 sentences: how that mechanism would be transferred to solve the problem.")
+    test: str = Field(description="One sentence: a concrete experiment that would show whether the idea works.")
+
+
+DREAMER_PROMPT = """You are an inventive scientist. A PROBLEM from one field has the same structure as a PAPER from a distant field.
+Propose ONE concrete research idea: which method or mechanism from the paper could be borrowed to solve the problem, and how.
+1. Copy the words of the abstract that describe that mechanism VERBATIM (mechanism_quote).
+2. Explain the transfer in 2-3 sentences: what in the problem plays the role of each part of the mechanism.
+3. Give one concrete experiment to test it.
+Be specific; do not just say "use ideas from X". This is a hypothesis to test, not a proven result."""
+
+
+def dream(problem: str, work: dict) -> dict:
+    mapping = "\n".join(f"- {m['element']} ↔ {m['counterpart']}" for m in work["matches"])
+    try:
+        i = _model(0.7, True).with_structured_output(Idea).invoke([
+            {"role": "system", "content": DREAMER_PROMPT},
+            {"role": "user", "content": f"PROBLEM: {problem}\n\nPAPER: {work['title']} ({work['year']})\n"
+                                        f"{work['abstract'][:3000]}\n\nSTRUCTURAL MATCH FOUND:\n{mapping}"}])
+    except Exception as e:
+        return {"work": work, "error": type(e).__name__}
+    return {"work": work, "idea": i.idea.strip(), "test": i.test.strip(), "quote": i.mechanism_quote.strip(),
+            # Fikir makaledeki gerçek bir mekanizmaya dayanıyor mu? KOD denetler
+            "grounded": quoted(i.mechanism_quote, f"{work['title']}. {work['abstract']}")}
+
+
 # ---------------------------------------------------------------- Run + report
 def run(problem: str, before: int | None = None) -> str:
     print("🧩 Abstracting the problem (LLM)...")
     sk = abstract(problem)
-    print(f"   objects: {sk.objects}\n   relations: {sk.relations}\n   goal: {sk.goal}\n   constraints: {sk.constraints}")
+    print(f"   objects: {sk.objects}\n   relations: {sk.relations}\n   goal: {sk.goal}\n   constraints: {sk.constraints}"
+          f"\n   core difficulty: {sk.core_difficulty}")
     source = source_field(sk.source_query, before)
     print(f"🏠 Problem's own field (code, from '{sk.source_query}'): {source['field']} — {source['domain']}")
 
@@ -209,20 +345,53 @@ def run(problem: str, before: int | None = None) -> str:
              + (f" · **History test:** only works published before {before}" if before else ""),
              "", "## Skeleton",
              f"- **Objects:** {'; '.join(sk.objects)}", f"- **Relations:** {'; '.join(sk.relations)}",
-             f"- **Goal:** {sk.goal}", f"- **Constraints:** {'; '.join(sk.constraints)}", "", "## Candidate bridges"]
+             f"- **Goal:** {sk.goal}", f"- **Constraints:** {'; '.join(sk.constraints)}",
+             f"- **Core difficulty:** {sk.core_difficulty}", "", "## Candidate bridges"]
+    candidates = []
     for a in analogies:
         print(f"🔭 {a.field}: '{a.query}'")
         works = explore(a, source, before)
         for w in works:
             novelty(w, source, before)
-            print(f"   {w['novelty']} [{w['field']}] {w['title'][:70]} ({w['year']}) — "
+            skeptic(sk, w)
+            depth = f" · depth {len(w['matches'])}/{len(elements(sk))}" if w["depth"] is not None else ""
+            print(f"   {w['novelty']} {w['verdict']}{depth} [{w['field']}] {w['title'][:60]} ({w['year']}) — "
                   f"{w['from_source']} of {w['citations']} citations from {source['field']}")
+            candidates.append(w)
         lines += ["", f"### {a.field} — `{a.query}`", f"*Mapping:* {a.mapping}"]
-        lines += [f"- {w['novelty']} **{w['title']}** ({w['year']}) — {w['field']}, {w['distance']}; "
-                  f"cited {w['citations']}×, of which {w['from_source']}× from {source['field']} — {w['link']}"
-                  for w in works] or ["- (no papers found outside the problem's field)"]
+        for w in works:
+            depth = f" ({len(w['matches'])}/{len(elements(sk))} skeleton elements matched)" if w["depth"] is not None else ""
+            lines.append(f"- {w['novelty']} · {w['verdict']}{depth} — **{w['title']}** ({w['year']}) — {w['field']}, "
+                         f"{w['distance']}; cited {w['citations']}×, of which {w['from_source']}× from {source['field']} — {w['link']}")
+            if w.get("core"):
+                lines.append(f"  - **core difficulty** ↔ \"{w['core']}\"")
+            lines += [f"  - {m['element']} ↔ *{m['counterpart']}* — \"{m['quote']}\"" for m in w["matches"]]
+        if not works:
+            lines.append("- (no papers found outside the problem's field)")
+
+    # Hayalperest: sadece derin bulunanlar; önce yeni köprüler, sonra derinlik (sıralamayı KOD yapar)
+    deep = [w for w in candidates if w["verdict"].startswith("💪")]
+    deep.sort(key=lambda w: (w["novelty"] != "🌉 new bridge", -w["depth"]))
+    lines += ["", "## 💡 Research ideas"]
+    if not deep:
+        lines.append("*No candidate passed the Skeptic (deep = at least half of the skeleton matched with quotes "
+                     "AND the core difficulty stated in the paper), "
+                     "so no ideas were generated.*")
+    for w in deep[:MAX_IDEAS]:
+        print(f"💡 Dreaming: {w['title'][:70]}...")
+        d = dream(problem, w)
+        lines += ["", f"### From: {w['title']} ({w['year']}, {w['field']}) — {w['novelty']}"]
+        if "error" in d:
+            lines.append(f"*Idea generation failed ({d['error']}).*")
+            continue
+        mark = "" if d["grounded"] else " ⚠️ *(this quote is not in the abstract — the idea may not rest on the paper)*"
+        lines += [f"- **Borrowed mechanism:** \"{d['quote']}\"{mark}", f"- **Idea:** {d['idea']}", f"- **Test:** {d['test']}"]
+        print(f"   {'✔ grounded' if d['grounded'] else '⚠️ not grounded'}: {d['idea'][:120]}")
+
     lines += ["", "*Novelty = how many works from the problem's own field cite the paper (OpenAlex). "
-                  "These are candidates to test, not discoveries.*"]
+                  "Depth = share of skeleton elements the Skeptic matched with a verbatim quote from the paper (checked by code); "
+                  "deep also requires the core difficulty to be stated in the paper. "
+                  "These are hypotheses to test, not discoveries.*"]
     return "\n".join(lines)
 
 
