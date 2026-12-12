@@ -188,6 +188,7 @@ The long-term goal: take a problem, strip it down to its **structural skeleton**
 ```bash
 python bridge.py "problem description"
 python bridge.py --before 1983 "problem description"   # history test: only works published before 1983
+python bridge.py --explore-only "problem description"  # skip Skeptic + Dreamer (fast, ~3 min)
 ```
 - **Abstractor** (LLM) — skeleton (objects, relations, goal, constraints) + 4-6 far-away fields, each with a search phrase **in that field's own vocabulary**. Code drops phrases that just reuse the problem's words, and asks again in a narrow question if the model copies the whole problem.
 - **Explorer** (code) — finds the problem's own field (most common OpenAlex field among its own search results), searches each phrase, drops off-topic hits (at least 2 of the phrase's words must be in the title/abstract) and papers from the problem's own field; shortens long phrases if they return nothing.
@@ -215,6 +216,27 @@ What happened:
 | + core-difficulty check | First try: asked in the problem's own words → said "no" even to Levinthal. Asked in field-neutral words → Levinthal ✔ yes (verbatim quote), Gothic ✘, food ✘. In the full run: **no false "deep"** — but also no true one, because that run's search phrases found weaker papers (LLM output varies between runs). | (not reached) |
 
 The bottleneck is now the **Explorer**: the same problem gives different search phrases on each run, and pre-1983 OpenAlex search is noisy. And a history test needs cases the model has *not* memorised.
+
+### Step 3: a steadier Explorer + a clean history test
+**Measured first:** the same problem, Explorer only (`--explore-only`), 3 runs → **0 shared papers** between any two runs. The proposed *fields* were almost the same each time; the *search phrases* were long, different sentences, and OpenAlex returned different papers for each.
+
+**Fix:** for every field the Abstractor also gives an **anchor** — the standard 1-3 word name of the system in that field ("spin glass", "protein folding"). Code searches the anchor and the phrase separately, merges, keeps a hit only if the anchor's words are in its title/abstract, and ranks papers found by both searches first.
+**Result:** shared papers between runs 0/29 → 1-3/28. Not stable yet — but **the same anchor now always returns the same papers**; the remaining variation is the model choosing a different anchor ("Ising model" instead of "spin glass").
+
+**A clean history test — information foraging.** In the 1990s, Pirolli & Card explained how people search for information with **optimal foraging theory** from ecology. Contamination probe first: asked directly which theory to borrow, the model says *"optimal stopping"* — it has not memorised this bridge (for the computer-virus → epidemic bridge it answers "SIR model" at once, so that one is out).
+```
+python bridge.py --before 1993 "A person searching for information reads documents from one source, gets diminishing returns, and must decide when to leave that source and move to another. ..."
+
+🏠 Problem's own field (code): Computer Science
+🔭 evolutionary_biology: anchor 'Optimal Foraging' + 'switching between prey types with diminishing returns'
+   🌉 new bridge 🤏 partial · depth 4/7  Optimal Foraging: A Selective Review of Theory and Tests (1977) — 0 of 4054 citations from Computer Science
+   🌉 new bridge 🤏 partial · depth 4/7  Optimal Foraging: Field Tests of Diet Choice and Habitat Switching (1981)
+        source ↔ habitats — "switch habitats when the profitability of one drops below that of another"
+```
+✅ The Explorer found the right field and the right papers, and the Novelty checker correctly says nobody in computer science had cited them before 1993.
+❌ The Skeptic was now **too strict**: the foraging papers matched 4-5/7 elements with good quotes, but failed the core-difficulty question, so none counted as "deep" and the Dreamer never ran. In the annealing test the Skeptic was too lenient; here too strict. Tuning it run by run would be fitting it to the test (the trap from v0.3) — the honest next step is a small **labelled set of deep/shallow pairs** to calibrate it.
+
+Also: these test runs used up OpenAlex's **free daily quota** (no key, shared per IP) → HTTP 429. The code now retries and stops with a clear message.
 
 What went wrong on the way (and was fixed in code):
 1. The model copied the whole problem as its "own field" search phrase → field unknown → **everything was labelled "new bridge" without data**. Now: a narrow follow-up question, and unknown field → ❔.
@@ -269,4 +291,5 @@ MODEL=anthropic:claude-sonnet-5-5       # paid, strongest (pip install langchain
 - [ ] **v1.0** — 🌉 Scientific Bridge Finder: proposes cross-disciplinary connections
   - [x] step 1: Abstractor → Explorer → Novelty checker (`bridge.py`, history test half-passed)
   - [x] step 2: Skeptic (quoted mapping + core-difficulty check) + Dreamer (idea grounded in a quoted mechanism)
-  - [ ] step 3: a steadier Explorer (several phrases per field, merged) + history tests the model has not memorised
+  - [x] step 3: steadier Explorer (anchor + phrase, merged) + a clean history test (information foraging: right field found)
+  - [ ] step 4: calibrate the Skeptic on a labelled set of deep/shallow pairs

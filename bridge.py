@@ -12,6 +12,7 @@ ve bu iki alan arasında daha önce köprü kurulmuş mu diye bak.
 Usage:
   python bridge.py "problem description"
   python bridge.py --before 1983 "problem description"     # history test: only works published before 1983
+  python bridge.py --explore-only "problem description"    # skip Skeptic + Dreamer (fast, ~3 min)
 """
 from __future__ import annotations
 
@@ -19,6 +20,7 @@ import math
 import os
 import re
 import sys
+import time
 from collections import Counter
 from datetime import datetime
 
@@ -39,7 +41,9 @@ MAX_IDEAS = 3          # Hayalperest en fazla kaç köprü için fikir yazsın (
 class Analogy(BaseModel):
     field: str = Field(description="A scientific field FAR from the problem's own field where the same skeleton appears.")
     mapping: str = Field(description="One sentence: which object/relation of the problem corresponds to what in that field.")
-    query: str = Field(description="2-6 word search phrase in THAT field's own vocabulary. Must not reuse the problem's domain words.")
+    anchor: str = Field(description="1-3 words: the standard NAME of the system or phenomenon in that field, like a textbook "
+                                    "chapter title (e.g. 'regime shift', 'food web'). No words from the problem.")
+    query: str = Field(description="2-5 word search phrase in THAT field's own vocabulary. Must not reuse the problem's domain words.")
 
 
 class Skeleton(BaseModel):
@@ -63,16 +67,18 @@ Given a PROBLEM:
    Use abstract words only ("units", "links", "signal", "cost", "state"), never the problem's field terms.
 2. List 4-6 FAR-AWAY scientific fields (physics, biology, ecology, economics, chemistry, linguistics...)
    where the SAME skeleton is studied. Prefer fields far from the problem's own field. Do not list the problem's own field.
-3. For each field, write a short search phrase in THAT FIELD'S OWN vocabulary — the words a researcher of that field
-   would put in a paper title. Do not copy words from the problem.
+3. For each field, give an ANCHOR: the standard 1-3 word name of the system or phenomenon in that field (a textbook
+   chapter title), and a short search phrase (2-5 words) in THAT FIELD'S OWN vocabulary — the words a researcher of
+   that field would put in a paper title. Do not copy words from the problem.
 
 Example (do not reuse): PROBLEM "How can we tell in advance that a power grid is close to a blackout?"
  skeleton: objects "a network of coupled units"; relations "load shifts to neighbours when a unit fails";
            goal "detect that the system is near a tipping point before it tips"; constraints "the collapse is sudden, few warning signs"
  core difficulty: "a slowly changing system can cross a threshold and jump abruptly to a different state"
- analogies: ecology — "lake ecosystem shifts suddenly from clear to turbid" — "critical slowing down regime shift";
-            medicine — "epileptic seizure as a sudden brain state change" — "seizure prediction early warning";
-            finance — "market crash after cascading defaults" — "systemic risk contagion banks"
+ analogies (field — mapping — anchor — query):
+            ecology — "lake ecosystem shifts suddenly from clear to turbid" — "regime shift" — "critical slowing down lakes";
+            medicine — "epileptic seizure as a sudden brain state change" — "epileptic seizure" — "seizure prediction EEG";
+            finance — "market crash after cascading defaults" — "systemic risk" — "contagion interbank defaults"
 """
 
 
@@ -112,7 +118,17 @@ def translated(query: str, problem: str) -> bool:
 def _get(params: dict) -> dict:
     if os.getenv("OPENALEX_API_KEY"):
         params = {**params, "api_key": os.getenv("OPENALEX_API_KEY")}
-    r = requests.get(API, params=params, headers=HEADERS, timeout=TIMEOUT)
+    # 429: OpenAlex'in anahtarsız günlük ücretsiz kotası (aynı IP paylaşır). Kısa bekleyip yeniden dene;
+    # kota bitmişse net bir mesajla dur (2026-12-12'de yoğun testler kotayı doldurdu, program çöküyordu).
+    for wait in (2, 5, 10, 0):
+        r = requests.get(API, params=params, headers=HEADERS, timeout=TIMEOUT)
+        if r.status_code != 429:
+            break
+        if wait:
+            time.sleep(wait)
+    if r.status_code == 429:
+        raise RuntimeError("OpenAlex daily free quota is used up (HTTP 429). Try again tomorrow, "
+                           "or add a free OPENALEX_API_KEY to .env.")
     r.raise_for_status()
     return r.json()
 
@@ -150,29 +166,39 @@ def source_field(query: str, before: int | None) -> dict:
     return {"field": w["field"], "field_id": field_id, "domain": w["domain"]}
 
 
-def on_topic(work: dict, query: str) -> bool:
-    """KOD denetimi: terimin anlamlı kelimelerinden en az ikisi (tek kelimeyse o) başlıkta/özette geçmeli.
-    İlk testte OpenAlex araması 1983 öncesinde alakasız sonuçlar döndürdü ("El patio andaluz")."""
+def on_topic(work: dict, query: str, anchor: str = "") -> bool:
+    """KOD denetimi: (1) çapanın anlamlı kelimelerinin HEPSİ başlıkta/özette geçmeli ("spin glass" → ikisi de);
+    (2) terimin anlamlı kelimelerinden en az ikisi (tek kelimeyse o) geçmeli.
+    Neden: 1983 öncesi arama alakasız sonuçlar döndürdü ("El patio andaluz", güneş enerjisi heliostatı)."""
+    text = _content_words(work["title"] + " " + work["abstract"])
+    if anchor and not _content_words(anchor) <= text:
+        return False
     words = _content_words(query)
-    return len(words & _content_words(work["title"] + " " + work["abstract"])) >= min(2, len(words))
+    return len(words & text) >= min(2, len(words))
 
 
 def explore(analogy: Analogy, source: dict, before: int | None) -> list[dict]:
-    """Analojinin terimiyle ara; alakasızları ve problemin kendi alanındakileri ele; alaka × log(atıf) ile sırala."""
-    # Uzun terim OpenAlex'te az sonuç veriyor ("spin glass frustration and energy landscape optimization" → 0).
-    # KOD kısaltarak yeniden dener: tam terim → ilk 3 kelime → ilk 2 kelime (alanın çekirdek kavramı başta olur).
-    # Kısaltırken bağlaçlar atılır ("metastable states in" değil "metastable states spin")
+    """Çapa ve terimle ayrı ayrı ara, birleştir; alakasızları ve problemin kendi alanındakileri ele.
+    Sıralama (KOD): önce kaç aramada çıktığı (iki aramada da çıkan daha güvenilir), sonra alaka × log(atıf).
+    Neden çapa: ölçümde aynı problem 3 çalıştırmada 0 ortak makale verdi — model her seferinde farklı uzun cümle
+    kuruyor, ama alanın çekirdek kavramı ("spin glass", "protein folding") pek değişmiyor."""
+    queries = [analogy.anchor, analogy.query]
+    # Uzun terim az sonuç veriyor → kısaltılmış hali de denenir (bağlaçsız ilk 3 kelime)
     words = [w for w in analogy.query.split() if w.lower() not in _STOP]
-    works, seen = [], set()
-    for q in dict.fromkeys([analogy.query, " ".join(words[:3]), " ".join(words[:2])]):
-        for w in search(q, before, per_page=50):
-            if (w["id"] not in seen and w["field_id"] and w["field_id"] != source["field_id"]
-                    and on_topic(w, q)):
-                seen.add(w["id"])
-                works.append(w)
-        if len(works) >= PER_QUERY:
-            break
-    works.sort(key=lambda w: -w["relevance"] * math.log(2 + w["citations"]))
+    if len(words) > 3:
+        queries.append(" ".join(words[:3]))
+    found = {}
+    for q in dict.fromkeys(x.strip() for x in queries if x.strip()):
+        results = search(q, before, per_page=50)
+        top = max((w["relevance"] for w in results), default=1) or 1
+        for w in results:
+            if not (w["field_id"] and w["field_id"] != source["field_id"] and on_topic(w, q, analogy.anchor)):
+                continue
+            entry = found.setdefault(w["id"], {**w, "hits": 0, "score": 0.0})
+            entry["hits"] += 1
+            # Farklı aramaların alaka puanları kıyaslanamaz → her aramanın en iyisine göre oranlanır
+            entry["score"] = max(entry["score"], w["relevance"] / top * math.log(2 + w["citations"]))
+    works = sorted(found.values(), key=lambda w: (-w["hits"], -w["score"]))
     for w in works:
         w["distance"] = "far (other domain)" if w["domain"] != source["domain"] else "near (same domain)"
     return works[:PER_QUERY]
@@ -326,7 +352,7 @@ def dream(problem: str, work: dict) -> dict:
 
 
 # ---------------------------------------------------------------- Run + report
-def run(problem: str, before: int | None = None) -> str:
+def run(problem: str, before: int | None = None, explore_only: bool = False) -> str:
     print("🧩 Abstracting the problem (LLM)...")
     sk = abstract(problem)
     print(f"   objects: {sk.objects}\n   relations: {sk.relations}\n   goal: {sk.goal}\n   constraints: {sk.constraints}"
@@ -336,7 +362,7 @@ def run(problem: str, before: int | None = None) -> str:
 
     analogies = []
     for a in sk.analogies[:MAX_ANALOGIES]:
-        if translated(a.query, problem):
+        if translated(a.query, problem) and translated(a.anchor, problem):
             analogies.append(a)
         else:
             print(f"   ✂️ dropped '{a.query}' ({a.field}): it reuses the problem's own words")
@@ -349,16 +375,19 @@ def run(problem: str, before: int | None = None) -> str:
              f"- **Core difficulty:** {sk.core_difficulty}", "", "## Candidate bridges"]
     candidates = []
     for a in analogies:
-        print(f"🔭 {a.field}: '{a.query}'")
+        print(f"🔭 {a.field}: anchor '{a.anchor}' + '{a.query}'")
         works = explore(a, source, before)
         for w in works:
             novelty(w, source, before)
-            skeptic(sk, w)
+            if explore_only:   # hızlı mod: Şüpheci + Hayalperest atlanır (Kâşif'i ölçmek için)
+                w.update(depth=None, verdict="—", matches=[], core="")
+            else:
+                skeptic(sk, w)
             depth = f" · depth {len(w['matches'])}/{len(elements(sk))}" if w["depth"] is not None else ""
             print(f"   {w['novelty']} {w['verdict']}{depth} [{w['field']}] {w['title'][:60]} ({w['year']}) — "
                   f"{w['from_source']} of {w['citations']} citations from {source['field']}")
             candidates.append(w)
-        lines += ["", f"### {a.field} — `{a.query}`", f"*Mapping:* {a.mapping}"]
+        lines += ["", f"### {a.field} — `{a.anchor}` + `{a.query}`", f"*Mapping:* {a.mapping}"]
         for w in works:
             depth = f" ({len(w['matches'])}/{len(elements(sk))} skeleton elements matched)" if w["depth"] is not None else ""
             lines.append(f"- {w['novelty']} · {w['verdict']}{depth} — **{w['title']}** ({w['year']}) — {w['field']}, "
@@ -371,6 +400,8 @@ def run(problem: str, before: int | None = None) -> str:
 
     # Hayalperest: sadece derin bulunanlar; önce yeni köprüler, sonra derinlik (sıralamayı KOD yapar)
     deep = [w for w in candidates if w["verdict"].startswith("💪")]
+    if explore_only:
+        return "\n".join(lines + ["", "*Explore-only run: Skeptic and Dreamer were skipped.*"])
     deep.sort(key=lambda w: (w["novelty"] != "🌉 new bridge", -w["depth"]))
     lines += ["", "## 💡 Research ideas"]
     if not deep:
@@ -401,6 +432,8 @@ def main():
             stream.reconfigure(encoding="utf-8", errors="replace")
     args = sys.argv[1:]
     before = None
+    explore_only = "--explore-only" in args
+    args = [a for a in args if a != "--explore-only"]
     if "--before" in args:
         i = args.index("--before")
         before = int(args[i + 1])
@@ -408,7 +441,11 @@ def main():
     problem = " ".join(args).strip() or input("Problem: ").strip()
     if not problem:
         return
-    report = run(problem, before)
+    try:
+        report = run(problem, before, explore_only)
+    except RuntimeError as e:   # OpenAlex kotası vb.: iz dökümü yerine kısa mesaj
+        print(f"\n❌ {e}")
+        return
     now = datetime.now()
     slug = re.sub(r"[^\w\s-]", "", problem.lower())[:50].strip().replace(" ", "-") or "bridge"
     REPORT_DIR.mkdir(parents=True, exist_ok=True)
