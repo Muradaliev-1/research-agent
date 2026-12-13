@@ -1,10 +1,54 @@
-# 🔬 Research Agent
+# 🔬 Research Agent — a research assistant that checks itself
 
-> An LLM research agent that searches real papers (OpenAlex + arXiv), reads them, writes a cited report — then **fact-checks its own report against the passages it actually read** (flagging hallucinations) and **shows where the papers contradict each other** and **who cites whom** (interactive citation map). Built with LangChain + LangGraph, runs **100% free and local** with Ollama (no API keys needed).
+> An LLM agent system that searches real scientific papers, reads them, and writes a cited report — then **fact-checks its own report against the passages it actually read**, **shows where the papers contradict each other**, and **maps who cites whom**. On top of it: an experimental **Bridge Finder** that looks for solutions to a problem in *distant* scientific fields.
+>
+> Built with **LangChain + LangGraph**, runs **100% free and local** (Ollama `qwen3:8b` on a 6 GB laptop GPU, free public APIs, no keys).
 
-You ask a question. The agent finds **real papers**, reads their full text, and writes a report where every claim is tied to a source (and a page or section). Then a separate verifier checks each claim against the text the agent actually saw.
+**Design idea:** a small local model is good at language and bad at bookkeeping. So the LLM only answers *narrow* questions, and **code does everything that can be checked** — numbering, ranking, counting, and verifying that every quote the LLM gives really appears in the source.
 
-A real run (shortened):
+## Results at a glance
+Every component has a test or a measured before/after — including the parts that do not work yet.
+
+| Component | What it does | Measured result |
+|---|---|---|
+| 🧪 **Verifier** (v0.2) | Splits the report into claims; an LLM judge compares each with the passages read; code checks the judge's quotes verbatim | Test on real reports with known errors: **0/2 false alarms**, 2/4 known errors caught (a judge that flags everything would be useless) |
+| ⚔️ **Contradiction detector** (v0.3) | Extracts findings with quotes, pairs them by code, LLM judges agree / contradict + likely reason | **3/3** on replication-crisis pairs (power posing, ego depletion) — partly fitted, see caveat |
+| 🔎 **Counter-evidence search** (v0.3.1) | Code searches for replications / meta-analyses of the claim | Mozart-effect question: disagreements found **0 → 1** (a meta-analysis the agent had missed) |
+| 🕸️ **Citation map** (v0.4) | Code-only (no LLM): citations between papers + *shared foundations* | Found the 1993 paper that started the Mozart effect, though no paper in the report cites another |
+| 🌉 **Bridge Finder** (v1.0, in progress) | Problem → structural skeleton → distant fields → papers → "has anyone built this bridge?" | Clean history test: for *information search* (pre-1993 data only) it found **optimal foraging theory** — the real 1990s bridge — a paper cited 4,054 times by then, **0 times from computer science** |
+| 🤔 **Skeptic** (Bridge Finder) | Rejects look-alike analogies; every mapping needs a verbatim quote | Calibrated on 9 labelled pairs: **2/4** true bridges found, **1/5** false alarms (was 0/4) |
+
+## Architecture
+```mermaid
+flowchart LR
+    Q([question]) --> P[planner<br/><i>LLM: search phrases</i>]
+    P --> CE[counter-evidence<br/><i>code: replications,<br/>meta-analyses</i>]
+    CE --> R[researcher<br/><i>LLM agent with tools</i>]
+    R -->|code: fewer than 2<br/>papers read?| R
+    R --> V[verifier<br/><i>LLM judge + code<br/>quote check</i>]
+    V --> C[contradictions<br/><i>LLM judge + code pairing</i>]
+    C --> M[citation map<br/><i>code only</i>]
+    M --> F([cited report<br/>+ HTML map])
+    R -. tools .- T[(OpenAlex · arXiv ·<br/>Europe PMC · NCBI · web)]
+```
+
+The Bridge Finder (`bridge.py`) is a separate pipeline: **Abstractor** (LLM) → **Explorer** (code) → **Novelty checker** (code) → **Skeptic** (LLM + code quote check) → **Dreamer** (LLM, idea grounded in a quoted mechanism).
+
+![Citation map of a real run: papers in the report (blue), counter-evidence (orange), shared foundations (grey), laid out by publication year](docs/citation-map.png)
+*Citation map from a real run ("Does sleep deprivation impair working memory?"): x axis = year, circle size = citations. Interactive HTML, no libraries, works offline.*
+
+## Quick start
+```bash
+pip install -r requirements.txt && ollama pull qwen3:8b
+python agent.py "Does listening to Mozart improve spatial reasoning?"
+python bridge.py --before 1993 "A person searching for information reads documents from one source, gets diminishing returns, and must decide when to leave it for another."
+```
+Full setup below ([Setup](#setup)). **Tech:** Python · LangChain (`create_agent`, tool calling, structured output) · LangGraph (`StateGraph`, conditional loops) · Ollama · OpenAlex / arXiv / Europe PMC APIs · pypdf.
+
+---
+
+## Example run
+A real run of the research agent (shortened):
 ```
 $ python agent.py "How has neuroscience inspired artificial intelligence research?"
 
