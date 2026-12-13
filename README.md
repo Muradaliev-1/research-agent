@@ -20,7 +20,7 @@ Every component has a test or a measured before/after — including the parts th
 
 ## Architecture
 ```mermaid
-flowchart LR
+flowchart TD
     Q([question]) --> P[planner<br/><i>LLM: search phrases</i>]
     P --> CE[counter-evidence<br/><i>code: replications,<br/>meta-analyses</i>]
     CE --> R[researcher<br/><i>LLM agent with tools</i>]
