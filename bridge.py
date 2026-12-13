@@ -316,9 +316,11 @@ def skeptic(sk: Skeleton, work: dict) -> None:
                             "counterpart": m.counterpart.strip(), "quote": m.quote.strip()})
     work["matches"] = sorted(matches, key=lambda x: x["no"])
     work["depth"] = len(matches) / len(els)
-    # "Derin" için iki şart: öğelerin çoğu eşleşmeli VE çekirdek zorluk makalede alıntıyla kanıtlanmalı
-    work["core"] = core_check(sk, work) if work["depth"] >= 0.3 else ""
-    work["verdict"] = ("💪 deep" if work["depth"] >= 0.5 and work["core"] else
+    # Karar sadece derinlik: öğelerin en az yarısı alıntıyla eşleşmeli.
+    # Çekirdek zorluk şartı kaldırıldı: test_skeptic.py'de 9 çiftin 9'una "hayır" dedi (doğru köprüler dahil),
+    # yani ayırt etmiyor, sadece engelliyordu. core_check() kalibrasyon testi için duruyor.
+    work["core"] = ""
+    work["verdict"] = ("💪 deep" if work["depth"] >= 0.5 else
                        "🤏 partial" if work["depth"] >= 0.3 else "🪶 shallow")
 
 
@@ -405,8 +407,7 @@ def run(problem: str, before: int | None = None, explore_only: bool = False) -> 
     deep.sort(key=lambda w: (w["novelty"] != "🌉 new bridge", -w["depth"]))
     lines += ["", "## 💡 Research ideas"]
     if not deep:
-        lines.append("*No candidate passed the Skeptic (deep = at least half of the skeleton matched with quotes "
-                     "AND the core difficulty stated in the paper), "
+        lines.append("*No candidate passed the Skeptic (deep = at least half of the skeleton matched with verbatim quotes), "
                      "so no ideas were generated.*")
     for w in deep[:MAX_IDEAS]:
         print(f"💡 Dreaming: {w['title'][:70]}...")
@@ -421,7 +422,7 @@ def run(problem: str, before: int | None = None, explore_only: bool = False) -> 
 
     lines += ["", "*Novelty = how many works from the problem's own field cite the paper (OpenAlex). "
                   "Depth = share of skeleton elements the Skeptic matched with a verbatim quote from the paper (checked by code); "
-                  "deep also requires the core difficulty to be stated in the paper. "
+                  "Deep = at least half matched (calibrated on a labelled set: finds 2/4 true bridges, 1/5 false alarm). "
                   "These are hypotheses to test, not discoveries.*"]
     return "\n".join(lines)
 

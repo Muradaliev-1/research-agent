@@ -100,8 +100,8 @@ def run_skeptic(papers: dict, fresh: bool) -> dict:
 
 # Aday karar kuralları: "derin" ne zaman denir? (LLM'i yeniden çalıştırmadan karşılaştırılır)
 RULES = {
-    "depth>=0.5 AND core (current)": lambda r: r["depth"] >= 0.5 and r["core"],
-    "depth>=0.5": lambda r: r["depth"] >= 0.5,
+    "depth>=0.5 AND core (old)": lambda r: r["depth"] >= 0.5 and r["core"],
+    "depth>=0.5 (current)": lambda r: r["depth"] >= 0.5,
     "core only": lambda r: r["core"],
     "depth>=0.5 OR core": lambda r: r["depth"] >= 0.5 or r["core"],
 }

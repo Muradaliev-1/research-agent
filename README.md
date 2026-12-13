@@ -206,7 +206,7 @@ In 3 of 3 runs the model proposed **spin glasses** — the analogy Kirkpatrick e
 Honest status: half a pass. It finds the right *field*, not yet the *method*, and "nobody cited it" is not the same as "it is a deep match" — so step 2 adds two more agents.
 
 ### Step 2: Skeptic + Dreamer
-- **Skeptic** — (1) the LLM maps every skeleton element to something in the paper and must copy the words that show it; code checks each quote is verbatim and that no quote is reused. (2) A narrow yes/no question: *does the paper itself state the problem's **core difficulty**?* (written by the Abstractor in field-neutral words), again with a verbatim quote checked by code. **Deep = at least half of the skeleton matched AND the core difficulty found.**
+- **Skeptic** — (1) the LLM maps every skeleton element to something in the paper and must copy the words that show it; code checks each quote is verbatim and that no quote is reused. (2) A narrow yes/no question: *does the paper itself state the problem's **core difficulty**?* (written by the Abstractor in field-neutral words), again with a verbatim quote checked by code. ~~Deep = at least half matched AND the core difficulty found~~ → after calibration (step 4): **deep = at least half of the skeleton matched**.
 - **Dreamer** — only for deep bridges: one concrete idea + a test, built on a mechanism quoted verbatim from the paper's abstract (code flags it ⚠️ if the quote is not there).
 
 What happened:
@@ -235,6 +235,17 @@ python bridge.py --before 1993 "A person searching for information reads documen
 ```
 ✅ The Explorer found the right field and the right papers, and the Novelty checker correctly says nobody in computer science had cited them before 1993.
 ❌ The Skeptic was now **too strict**: the foraging papers matched 4-5/7 elements with good quotes, but failed the core-difficulty question, so none counted as "deep" and the Dreamer never ran. In the annealing test the Skeptic was too lenient; here too strict. Tuning it run by run would be fitting it to the test (the trap from v0.3) — the honest next step is a small **labelled set of deep/shallow pairs** to calibrate it.
+
+### Step 4: calibrating the Skeptic on a labelled set (`test_skeptic.py`)
+Instead of tuning on single runs, 9 hand-labelled (problem, paper) pairs — 4 real bridges (e.g. Levinthal's protein-folding paradox ↔ placement; Pyke's optimal foraging ↔ information search) and 5 look-alikes — are judged once, and candidate decision rules are compared offline on the saved results:
+
+| Rule for "deep" | True bridges found | False "deep" |
+|---|---|---|
+| depth ≥ 0.5 AND core difficulty (old) | 0/4 | 0/5 |
+| **depth ≥ 0.5 (now used)** | **2/4** | **1/5** |
+| core difficulty only | 0/4 | 0/5 |
+
+The core-difficulty question answered **"no" for all 9 papers** — it did not separate anything, it only blocked. So it was dropped from the decision. Depth alone is a weak signal (true bridges scored 0.43-0.71, look-alikes 0-0.57), and 9 pairs is a small set — this is an honest baseline, not a solved problem.
 
 Also: these test runs used up OpenAlex's **free daily quota** (no key, shared per IP) → HTTP 429. The code now retries and stops with a clear message.
 
@@ -292,4 +303,4 @@ MODEL=anthropic:claude-sonnet-5-5       # paid, strongest (pip install langchain
   - [x] step 1: Abstractor → Explorer → Novelty checker (`bridge.py`, history test half-passed)
   - [x] step 2: Skeptic (quoted mapping + core-difficulty check) + Dreamer (idea grounded in a quoted mechanism)
   - [x] step 3: steadier Explorer (anchor + phrase, merged) + a clean history test (information foraging: right field found)
-  - [ ] step 4: calibrate the Skeptic on a labelled set of deep/shallow pairs
+  - [x] step 4: calibrate the Skeptic on a labelled set of deep/shallow pairs (core check dropped: 0/4 → 2/4 found)
